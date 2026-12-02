@@ -1,0 +1,19 @@
+{
+  "name": "hcm-patient-service",
+  "version": "1.0.0",
+  "description": "Patient profiles and medical records (MongoDB)",
+  "main": "src/index.js",
+  "private": true,
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.js",
+    "dev": "node --env-file-if-exists=.env --watch src/index.js"
+  },
+  "engines": { "node": ">=22.9" },
+  "dependencies": {
+    "express": "^4.21.2",
+    "morgan": "^1.10.0",
+    "jsonwebtoken": "^9.0.2",
+    "amqplib": "^0.10.5",
+    "mongoose": "^8.9.5"
+  }
+}

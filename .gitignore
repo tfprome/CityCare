@@ -1,0 +1,17 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+
+# Env files (keep the example template)
+.env
+.env.*
+!.env.example
+*.bak
+
+# --- DevOps files: held back for a later push. Remove this block to commit them. ---
+Dockerfile
+.dockerignore
+docker-compose*.yml
+compose*.yml

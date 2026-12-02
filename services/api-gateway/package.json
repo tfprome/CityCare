@@ -1,0 +1,19 @@
+{
+  "name": "hcm-api-gateway",
+  "version": "1.0.0",
+  "description": "Single entry point: routing, CORS, rate limiting",
+  "main": "src/index.js",
+  "private": true,
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.js",
+    "dev": "node --env-file-if-exists=.env --watch src/index.js"
+  },
+  "engines": { "node": ">=22.9" },
+  "dependencies": {
+    "express": "^4.21.2",
+    "morgan": "^1.10.0",
+    "cors": "^2.8.5",
+    "express-rate-limit": "^7.5.0",
+    "http-proxy-middleware": "^3.0.3"
+  }
+}
