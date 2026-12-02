@@ -10,7 +10,7 @@ A microservice-based clinic platform. Patients register, book doctors and pay bi
                     └─────────┬────────────┘
                               ▼
                     ┌──────────────────────┐
-                    │  api-gateway (Node)  │  :8080  routing · CORS · rate limiting
+                    │  api-gateway (Node)  │  :8000  routing · CORS · rate limiting
                     └─────────┬────────────┘
         ┌──────────────┬──────┴───────┬───────────────┬────────────────────┐
         ▼              ▼              ▼               ▼                    ▼
@@ -73,7 +73,7 @@ docker compose up -d --build
 | URL | What |
 |---|---|
 | http://localhost:3000 | Web app |
-| http://localhost:8080/api/health | Gateway + health of every service |
+| http://localhost:8000/api/health | Gateway + health of every service |
 | http://localhost:8025 | MailHog inbox (every email the system sends) |
 | http://localhost:15672 | RabbitMQ console (`hcm` / `hcmpw`) |
 | `localhost:3307` / `localhost:27018` | MySQL / MongoDB from your host |
@@ -111,7 +111,7 @@ AUTH_SERVICE_URL=http://localhost:4001 PATIENT_SERVICE_URL=http://localhost:4002
 cd services/notification-service && pip install -r requirements.txt
 uvicorn app.main:app --port 5000 --reload
 
-# Frontend (proxies /api to localhost:8080)
+# Frontend (proxies /api to localhost:8000)
 cd frontend && npm install && npm run dev
 ```
 

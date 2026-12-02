@@ -5,7 +5,7 @@ const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 
-const PORT = process.env.PORT || 8080;
+const PORT = process.env.PORT || 8000;
 const SERVICES = {
   auth: process.env.AUTH_SERVICE_URL || 'http://localhost:4001',
   patient: process.env.PATIENT_SERVICE_URL || 'http://localhost:4002',
