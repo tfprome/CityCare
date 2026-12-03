@@ -3,6 +3,7 @@ const morgan = require('morgan');
 const mongoose = require('mongoose');
 const events = require('./lib/events');
 const { errorHandler } = require('./lib/http');
+const { healthRoutes } = require('./lib/health');
 const Patient = require('./models/Patient');
 
 const PORT = process.env.PORT || 4002;
@@ -37,7 +38,12 @@ async function main() {
   app.use(express.json());
   app.use(morgan('dev'));
 
-  app.get('/health', (req, res) => res.json({ service: 'patient-service', status: 'ok' }));
+  app.use(
+    healthRoutes('patient-service', {
+      mongodb: () => mongoose.connection.db.admin().ping(),
+      rabbitmq: () => { if (!events.isConnected()) throw new Error('not connected'); },
+    })
+  );
   app.use('/patients', require('./routes/patients'));
   app.use('/internal', require('./routes/internal'));
   app.use(errorHandler);

@@ -30,21 +30,26 @@ app.use(morgan('dev'));
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/auth/login', rateLimit({ windowMs: 15 * 60_000, limit: 20, message: { error: 'Too many login attempts, try again later' } }));
 
-// Aggregated health of every downstream service.
+// The gateway's own probes (it has no dependencies of its own). Not under /api, so not public via nginx.
+app.get('/live', (req, res) => res.json({ service: 'api-gateway', status: 'ok' }));
+app.get('/health', (req, res) => res.json({ service: 'api-gateway', status: 'ok' }));
+
+// Aggregated health of every downstream service, including each one's dependency checks.
 app.get('/api/health', async (req, res) => {
-  const checks = await Promise.all(
+  const results = await Promise.all(
     Object.entries(SERVICES).map(async ([name, url]) => {
       try {
-        const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2000) });
-        return [name, r.ok ? 'up' : `http ${r.status}`];
+        const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) });
+        const body = await r.json().catch(() => ({}));
+        return [name, { status: r.ok ? 'up' : 'degraded', checks: body.checks || {} }];
       } catch {
-        return [name, 'down'];
+        return [name, { status: 'down' }];
       }
     })
   );
-  const services = Object.fromEntries(checks);
-  const healthy = Object.values(services).every((s) => s === 'up');
-  res.status(healthy ? 200 : 503).json({ gateway: 'up', services });
+  const services = Object.fromEntries(results);
+  const healthy = Object.values(services).every((s) => s.status === 'up');
+  res.status(healthy ? 200 : 503).json({ gateway: 'up', status: healthy ? 'ok' : 'degraded', services });
 });
 
 for (const { paths, target } of ROUTES) {

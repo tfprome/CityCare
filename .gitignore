@@ -15,3 +15,7 @@ Dockerfile
 .dockerignore
 docker-compose*.yml
 compose*.yml
+
+
+# Project requirement documents (local reference only)
+/req/
