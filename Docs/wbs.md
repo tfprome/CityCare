@@ -2,11 +2,24 @@
 
 **Project:** CityCare, a microservices healthcare app moved onto a DevOps platform (DEV on a local k3s VM, PROD on AWS)  
 **Period:** Tue 1 Dec to Wed 30 Dec 2026 (20 working days; no work on Wed 16 Dec and Fri 25 Dec)  
-**Size:** 5 weekly work packages (Epics), 24 deliverables (Stories), 71 tasks, about 141 estimated hours  
+**Size:** 5 weekly work packages (Epics), 24 deliverables (Stories), 72 tasks, about 142 estimated hours  
 **Owner:** Prome  
-**Version:** v1, 2 Dec 2026
+**Version:** v2, 3 Dec 2026
 
 The WBS is organised the way the client asks the Redmine plan to be: one Epic per week, each ending at a checkpoint, broken into Stories and Tasks. The codes here match the WBS column in `CityCare_Redmine_Weekly_Tasks_and_WBS.xlsx`, so each Redmine ticket traces back to one WBS element.
+
+**Changes in v2 (3 Dec 2026)**
+
+- **Delivery flow is Docker → k3s → Jenkinsfile.** Helm and Argo CD are dropped. CityCare is deployed from plain Kubernetes manifests (`k3s/dev`, `k3s/prod`) with `kubectl`, first by script and then from Jenkins.
+- **Jenkins replaces GitHub Actions.**
+  - **Where it runs:** in the DEV Vagrant VM, set up as code. It polls GitHub, because the VM can't receive webhooks.
+  - **How it reaches PROD:** the k3s API, through an SSM port-forward.
+  - Two tasks change: 2.2.3 is new, and 3.2 is rewritten.
+- **No Helm for third-party tools either.** Monitoring is installed from upstream plain manifests (3.3.2, +1 h).
+- **Secrets:** Sealed Secrets is dropped.
+  - DEV secrets are generated on the cluster by `k3s/dev/deploy.sh`.
+  - PROD secrets live in SSM Parameter Store and are read at deploy time (2.3.4).
+- **Started early:** the `k3s/dev` manifests were started on 3 Dec, ahead of 2.3.1 and 2.3.2. Until the VM exists, they run on k3s in WSL.
 
 ## 1. WBS diagram
 
@@ -17,18 +30,18 @@ The WBS is organised the way the client asks the Redmine plan to be: one Epic pe
 | WBS | Work package | Dates | Checkpoint | Stories | Tasks | Est. hours |
 |---|---|---|---|---:|---:|---:|
 | 1 | Week 1 · Plan approved | Wed 2 Dec – Fri 4 Dec | CP1 · Fri 4 Dec | 5 | 15 | 23 |
-| 2 | Week 2 · Platform live | Mon 7 Dec – Fri 11 Dec | CP2 · Fri 11 Dec | 6 | 16 | 40 |
-| 3 | Week 3 · Safe changes, visible health | Mon 14 Dec – Fri 18 Dec | CP3 · Fri 18 Dec | 4 | 15 | 30.5 |
+| 2 | Week 2 · Platform live | Mon 7 Dec – Fri 11 Dec | CP2 · Fri 11 Dec | 6 | 17 | 40 |
+| 3 | Week 3 · Safe changes, visible health | Mon 14 Dec – Fri 18 Dec | CP3 · Fri 18 Dec | 4 | 15 | 31.5 |
 | 4 | Week 4 · Ready for handover | Mon 21 Dec – Thu 24 Dec | CP4 · Thu 24 Dec | 6 | 15 | 30.5 |
 | 5 | Week 5 · Release and handover | Mon 28 Dec – Wed 30 Dec | Final · Wed 30 Dec | 3 | 10 | 17 |
-| | **Total** | | | **24** | **71** | **141** |
+| | **Total** | | | **24** | **72** | **142** |
 
 Estimates assume 8 working hours a day. Week 2 is fully booked (40 of 40 hours), so it has no slack.
 
 ## 3. Hierarchy
 
 ```text
-0  CityCare DevOps Platform  (141 h)
+0  CityCare DevOps Platform  (142 h)
 ├── 1  Week 1 · Plan approved  (23 h)
 │   ├── 1.1  Repository and Redmine set up  (5 h)
 │   │   ├── 1.1.1  Create private GitHub repo; first commit = application code only
@@ -54,39 +67,40 @@ Estimates assume 8 working hours a day. Week 2 is fully booked (40 of 40 hours),
 │   ├── 2.1  Container images ready for Kubernetes  (4.5 h)
 │   │   ├── 2.1.1  Harden Dockerfiles
 │   │   └── 2.1.2  Add /ready endpoints and graceful SIGTERM shutdown
-│   ├── 2.2  DEV environment on local VM  (6 h)
+│   ├── 2.2  DEV environment on local VM  (8 h)
 │   │   ├── 2.2.1  Vagrantfile and Ansible playbook installing k3s
-│   │   └── 2.2.2  Install MinIO, MailHog and Sealed Secrets controller in DEV
-│   ├── 2.3  Helm chart for CityCare  (13 h)
-│   │   ├── 2.3.1  Helm templates for 7 app services
+│   │   ├── 2.2.2  Install MinIO and MailHog in DEV
+│   │   └── 2.2.3  Jenkins in the DEV VM, as code
+│   ├── 2.3  Kubernetes manifests for CityCare  (12 h)
+│   │   ├── 2.3.1  Manifests for 7 app services (k3s/dev)
 │   │   ├── 2.3.2  StatefulSets for MySQL, MongoDB and RabbitMQ
-│   │   ├── 2.3.3  values-dev / values-prod and frontend-only Ingress
-│   │   └── 2.3.4  Move secrets out of code into Sealed Secrets
+│   │   ├── 2.3.3  k3s/prod variant and frontend-only Ingress
+│   │   └── 2.3.4  Secrets out of code: generated in DEV, SSM Parameter Store in PROD
 │   ├── 2.4  PROD on AWS with Terraform  (8.5 h)
 │   │   ├── 2.4.1  Terraform bootstrap: S3 remote state and DynamoDB lock
 │   │   ├── 2.4.2  Terraform: VPC, subnets, security groups, IAM, ECR, S3 buckets
 │   │   └── 2.4.3  Terraform + Ansible: EC2 node(s) running k3s
-│   ├── 2.5  Deploy to DEV and PROD  (6.5 h)
-│   │   ├── 2.5.1  Install Argo CD in DEV and PROD; one Application per environment
+│   ├── 2.5  Deploy to DEV and PROD  (5.5 h)
+│   │   ├── 2.5.1  deploy.sh per environment (kubectl apply; PROD through SSM port-forward)
 │   │   ├── 2.5.2  Push images to ECR and deploy CityCare to DEV and PROD
 │   │   └── 2.5.3  Makefile: up-dev, up-prod, destroy-prod; rebuild-from-zero test
 │   └── 2.6  Checkpoint 2  (1.5 h)
 │       ├── 2.6.1  Prepare Checkpoint 2 evidence page in Redmine
 │       └── 2.6.2  Checkpoint 2 review with client
-├── 3  Week 3 · Safe changes, visible health  (30.5 h)
+├── 3  Week 3 · Safe changes, visible health  (31.5 h)
 │   ├── 3.1  Tests and lint  (7 h)
 │   │   ├── 3.1.1  ESLint and node:test unit tests for Node services
 │   │   ├── 3.1.2  ruff and pytest for notification-service
 │   │   └── 3.1.3  API smoke test script
-│   ├── 3.2  CI/CD pipeline  (10.5 h)
-│   │   ├── 3.2.1  GitHub Actions per service with path filters: lint, test, build
+│   ├── 3.2  CI/CD pipeline (Jenkinsfile)  (10.5 h)
+│   │   ├── 3.2.1  Jenkinsfile with a stage per service (changeset filter): lint, test, build
 │   │   ├── 3.2.2  Security checks: Trivy image/dependency scan and gitleaks
-│   │   ├── 3.2.3  Push to ECR by commit SHA and update DEV via GitOps
-│   │   ├── 3.2.4  Promote the same digest to PROD with manual approval
+│   │   ├── 3.2.3  Push to ECR by commit SHA and deploy to DEV from Jenkins
+│   │   ├── 3.2.4  Promote the same digest to PROD after Jenkins input approval
 │   │   └── 3.2.5  Roll back a bad release without downtime
-│   ├── 3.3  Observability  (11.5 h)
+│   ├── 3.3  Observability  (12.5 h)
 │   │   ├── 3.3.1  Add /metrics and JSON logs with request id
-│   │   ├── 3.3.2  Deploy kube-prometheus-stack and Loki/Promtail via Argo CD
+│   │   ├── 3.3.2  Deploy kube-prometheus and Loki/Promtail from plain manifests
 │   │   ├── 3.3.3  Grafana dashboards per service
 │   │   ├── 3.3.4  Alert rules and Alertmanager routing; prove an alert fires
 │   │   └── 3.3.5  Define and measure the SLO with burn-rate alerts
