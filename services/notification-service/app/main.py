@@ -10,8 +10,9 @@ import jwt
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 
-from . import config, store
+from . import config, store, workers
 from .workers import run_consumer, run_reminders
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
@@ -55,9 +56,24 @@ def _oid(value: str) -> ObjectId:
         raise HTTPException(404, "Notification not found")
 
 
+@app.get("/live")
+def live():
+    """Liveness: the process is up and answering. No dependency checks."""
+    return {"service": "notification-service", "status": "ok"}
+
+
 @app.get("/health")
 def health():
-    return {"service": "notification-service", "status": "ok"}
+    """Readiness: checks MongoDB and RabbitMQ. 503 if either is down."""
+    checks = {
+        "mongodb": "up" if store.ping() else "down",
+        "rabbitmq": "up" if workers.rabbitmq_connected.is_set() else "down",
+    }
+    healthy = all(v == "up" for v in checks.values())
+    return JSONResponse(
+        status_code=200 if healthy else 503,
+        content={"service": "notification-service", "status": "ok" if healthy else "degraded", "checks": checks},
+    )
 
 
 @app.get("/notifications")

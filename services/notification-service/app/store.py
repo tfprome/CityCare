@@ -1,6 +1,7 @@
 """MongoDB persistence for notifications (the in-app inbox + email delivery log)."""
 from datetime import datetime, timezone
 
+import pymongo
 from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.errors import DuplicateKeyError
 
@@ -9,6 +10,16 @@ from . import config
 _client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000, tz_aware=True)
 db = _client.get_default_database()
 notifications = db["notifications"]
+
+
+def ping(timeout_s: float = 2.0) -> bool:
+    """True if MongoDB answers a ping within timeout_s (covers server selection too)."""
+    try:
+        with pymongo.timeout(timeout_s):
+            _client.admin.command("ping")
+        return True
+    except Exception:
+        return False
 
 
 def ensure_indexes() -> None:

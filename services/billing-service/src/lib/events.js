@@ -62,4 +62,7 @@ async function subscribe(queue, routingKeys, handler) {
   console.log(`[events] consuming ${queue} [${routingKeys.join(', ')}]`);
 }
 
-module.exports = { connect, publish, subscribe };
+// True once connected. A closed connection exits the process (see connect), so no stale state.
+const isConnected = () => channel !== null;
+
+module.exports = { connect, publish, subscribe, isConnected };

@@ -115,7 +115,18 @@ uvicorn app.main:app --port 5000 --reload
 cd frontend && npm install && npm run dev
 ```
 
-The environment variables each service reads are listed in `docker-compose.yml`.
+The environment variables each service reads are listed in its `.env.example`. Copy it to `.env` and fill in real values.
+
+## Health checks
+
+Every service exposes the same two endpoints:
+
+| Endpoint | Use | Behaviour |
+|---|---|---|
+| `GET /live` | Liveness probe | `200` while the process answers. No dependency checks. |
+| `GET /health` | Readiness probe, monitoring | Checks the service's dependencies (MongoDB / MySQL, RabbitMQ), 2 s timeout each. `200 {"status":"ok"}` or `503 {"status":"degraded"}` with a `checks` map showing what is `down`. |
+
+`GET /api/health` on the gateway combines every service's `/health` into one view. The frontend's nginx answers `GET /health` itself.
 
 ## Project layout
 

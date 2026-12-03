@@ -15,10 +15,14 @@ from .handlers import HANDLERS, send_reminder
 
 log = logging.getLogger("workers")
 
+# Set while the event consumer holds an open RabbitMQ channel; read by /health.
+rabbitmq_connected = threading.Event()
+
 
 def run_consumer(stop: threading.Event) -> None:
     while not stop.is_set():
         connection = None
+        rabbitmq_connected.clear()
         try:
             connection = pika.BlockingConnection(pika.URLParameters(config.RABBITMQ_URL))
             channel = connection.channel()
@@ -27,6 +31,7 @@ def run_consumer(stop: threading.Event) -> None:
             for key in config.ROUTING_KEYS:
                 channel.queue_bind(config.QUEUE, config.EXCHANGE, key)
             channel.basic_qos(prefetch_count=10)
+            rabbitmq_connected.set()
             log.info("consuming %s", config.QUEUE)
 
             for method, _props, body in channel.consume(config.QUEUE, inactivity_timeout=1):
@@ -50,6 +55,7 @@ def run_consumer(stop: threading.Event) -> None:
             log.warning("RabbitMQ unavailable (%s), retrying in 3s", exc.__class__.__name__)
             stop.wait(3)
         finally:
+            rabbitmq_connected.clear()
             if connection and connection.is_open:
                 try:
                     connection.close()
