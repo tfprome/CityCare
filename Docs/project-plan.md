@@ -1,7 +1,7 @@
 # CityCare DevOps Platform · Project Plan
 
 **Project:** CityCare, a clinic-management app made of microservices, moved onto a production DevOps platform
-**Owner:** Prome · **Period:** Tue 1 Dec – Wed 30 Dec 2026 · **Version:** v1, 3 Dec 2026
+**Owner:** Prome · **Period:** Tue 1 Dec – Wed 30 Dec 2026 · **Version:** v1.1, 4 Dec 2026
 **Related:** [WBS](wbs.md) (tasks, dates, hours), [decision records](ard/README.md)
 
 This plan answers the six questions in handbook §5: what I deliver and how I prove it, the architecture, my tool choices, milestones, risks and cost, and my engineering standards.
@@ -76,7 +76,7 @@ CityCare runs today only on a laptop, with Docker Compose. I will turn it into a
 | Where | VM on my PC (Vagrant), `192.168.56.10` | AWS EC2 `t3a.medium`, gp3 ≤ 30 GB, in my assigned region | Second VM on my PC (Vagrant), `192.168.56.20` |
 | Built by | Vagrant + Ansible | Terraform (network, EC2, IAM, ECR, S3), then Ansible (k3s) | Vagrant + Ansible |
 | Runs | k3s, CityCare, MongoDB, MySQL, RabbitMQ, MailHog, MinIO, **Jenkins** | k3s, CityCare, MongoDB, MySQL, RabbitMQ, node and DB exporters, backup and extract CronJobs | Prometheus, Grafana, Alertmanager, Loki |
-| Reached by | the VM's IP, through the Traefik Ingress | the instance's public IP, through Traefik on 80/443 only; admin access through **SSM only** | the VM's IP, Grafana only |
+| Reached by | the VM's IP, through the Traefik Ingress | the instance's public IP, through Traefik on 80/443 only, at `<ip>.sslip.io`. The IP changes at every start (no Elastic IP), and `make prod-url` prints the current one. Admin access goes through **SSM only**, by instance ID | the VM's IP, Grafana only |
 
 Until the DEV VM exists, DEV runs on the k3s in WSL (`k3s/dev`, working since 3 Dec).
 
@@ -85,9 +85,19 @@ Until the DEV VM exists, DEV runs on the k3s in WSL (`k3s/dev`, working since 3 
 - **Region:** one region only.
 - **Tags:** every resource gets five tags through `default_tags`: `Name`, `Owner = trainee-<id>`, `Project = citycare`, `Environment = prod`, `CostCenter = bjit-academy-ysd6-devops-cloud-final-project`.
 - **Names:** every name follows `trainee-<id>-citycare-<type>-<role>[-<nn>]`, for example `trainee-<id>-citycare-ec2-app-01` or `trainee-<id>-citycare-s3-data-raw`.
-- **Network:** one `t3a.medium` with no NAT gateway, Elastic IP or load balancer. It sits in a public subnet with the default public IP. The security group allows 80/443 in and no SSH.
-- **IAM:** every IAM role has the permissions boundary `BJIT-ACADEMY-YSD6-DEVOPS-CLOUD-TRAINEES-BOUNDARY`. There are separate roles for the node, backups and the data export, each with only the access it needs.
-- **State:** Terraform state lives in S3 (`trainee-<id>-citycare-s3-iac-state`) with locking.
+- **Network:** one `t3a.medium` with no NAT gateway, Elastic IP or load balancer. It sits in a public subnet in one AZ, with the default public IP.
+  - **Security group:** 80/443 in, and nothing else: no SSH (22) and no k3s API (6443).
+  - **S3 traffic:** goes through a free **S3 gateway endpoint**.
+  - **SSM and ECR:** reached through the internet gateway. There are no interface endpoints (about $7 per month each).
+- **Instance:**
+  - **CPU credits:** `cpu_credits = "standard"`, so there are no unlimited-mode credit charges.
+  - **Hardening:** IMDSv2 required; gp3 root volume encrypted, with `delete_on_termination`.
+  - **Memory:** a 1–2 GB swapfile as a safety net for the 4 GB node.
+  - **Image pulls:** the kubelet `ecr-credential-provider` uses the node role, so there is no pull secret to refresh.
+- **IAM:** every IAM role has the permissions boundary `BJIT-ACADEMY-YSD6-DEVOPS-CLOUD-TRAINEES-BOUNDARY`. There are separate roles for the node, backups, the data export and the stop/start scheduler, each with only the access it needs.
+- **Secrets:** standard-tier SecureString parameters with the `aws/ssm` key, which cost nothing. Values are written by a script and never kept in Terraform state or Git.
+- **State:** Terraform state lives in S3 (`trainee-<id>-citycare-s3-iac-state`) with **S3-native locking** (`use_lockfile`, Terraform ≥ 1.10). There is no DynamoDB table, because DynamoDB is not on the guideline's list of services.
+- **Services:** only the services on the guideline's list are used. Anything else (DynamoDB, AWS Budgets, Route 53, NAT, load balancers) may be refused.
 
 ### 3.3 Monitoring VM: how it reaches PROD
 
@@ -95,7 +105,10 @@ The monitoring VM is on my PC and PROD is in AWS, and nothing in PROD may be pub
 
 - **No public metrics port.** PROD runs a small in-cluster Prometheus in agent mode with short retention, plus the exporters, and exposes no port to the internet.
 - **SSM tunnel.** The monitoring VM keeps an **SSM port-forwarding session** open to PROD (a systemd service) and federates metrics and logs through it. The tunnel uses my IAM credentials and needs no open port.
-- **Backstop.** The monitoring VM is off when my PC is off. So a **CloudWatch alarm with SNS email** watches the EC2 instance (status checks) and the frontend URL as a backstop. That way "PROD is down" is still reported while the monitoring VM is down.
+- **Backstop.** The monitoring VM is off when my PC is off, so two cheap AWS checks send **SNS email** instead. That way "PROD is down" is still reported while the monitoring VM is down.
+  - A **CloudWatch alarm** watches the EC2 status checks.
+  - A small **Lambda**, run every 5 minutes by EventBridge Scheduler, looks up the instance's current public IP and probes `/api/health`.
+  - Both stay inside the free tier. The Lambda's logs are kept 7 days.
 
 This trade-off is recorded in an ADR.
 
@@ -134,7 +147,7 @@ Each row becomes an ADR (WBS 1.3.5) with the format: problem, options, decision,
 | 8 | Deploy DEV | `kubectl set image` to that digest; wait for the rollout | rollout fails |
 | 9 | Smoke test DEV | `/api/health`, log in, list doctors | any check fails |
 | 10 | **Approval** | Jenkins `input`: I approve or reject | rejected or timed out |
-| 11 | Deploy PROD | **same digest**, through the SSM tunnel; rolling update with `maxUnavailable: 0` | rollout fails, then automatic `kubectl rollout undo` |
+| 11 | Deploy PROD | **same digest**, through the SSM tunnel (opened by instance ID, which stays the same across stop and start); rolling update with `maxUnavailable: 0` | rollout fails, then automatic `kubectl rollout undo` |
 | 12 | Smoke test PROD | same checks as stage 9 | failure triggers a rollback, then an alert |
 
 Images are scanned **before** they reach any environment, so a vulnerable image never runs in DEV either. Rollback is `kubectl rollout undo`, or re-running the pipeline with the previous SHA.
@@ -153,16 +166,16 @@ Images are scanned **before** they reach any environment, so a vulnerable image 
 | 6 | Report | Gold tables (bookings, no-shows, revenue, unpaid invoices by doctor and specialty) feed an AI/BI dashboard. |
 | 7 | Alert | The job emails on failure with the day, the step and the reason. |
 
-The job, tables and dashboard are defined as code (Databricks Asset Bundles). The job takes a `date` parameter, so any past day can be re-run (backfill). The Databricks token is stored in `/trainee-<id>/citycare/databricks-token` in Parameter Store. The export job has its own IAM role, which can only write to the raw bucket and read that token. A small **data generator** creates realistic daily activity, because there are no real customers.
+The job, tables and dashboard are defined as code (Databricks Asset Bundles). The job takes a `date` parameter, so any past day can be re-run (backfill). The Databricks token is stored in `/trainee-<id>/citycare/databricks-token` in Parameter Store. The export job has its own IAM role, which can only write new files to the raw bucket (`PutObject`, no delete) and read that token. The backup and export CronJobs assume their roles from the node role, because k3s has no IRSA. No access keys are stored on the cluster. A small **data generator** creates realistic daily activity, because there are no real customers.
 
 ---
 
 ## 7. Backup and recovery (must-have 6)
 
-- **Backups:** a nightly CronJob runs `mysqldump` and `mongodump` and writes to `trainee-<id>-citycare-s3-backup`, with lifecycle expiry. In DEV it writes to MinIO.
+- **Backups:** a nightly CronJob runs `mysqldump` and `mongodump` and writes to `trainee-<id>-citycare-s3-backup`. A lifecycle rule expires backups after 14 days. In DEV it writes to MinIO.
 - **Restore:** a scripted restore, rehearsed by dropping a database and restoring it, timed. I state the **RTO** and **RPO** from the measurements.
 - **Failure drills:** delete a service pod, kill RabbitMQ, restart the node, and stop and start the EC2 instance. For each I record the recovery time.
-- **Daily stop and start:** the server stops every evening and starts every morning by schedule (EventBridge + Lambda, or an SSM Automation). The platform must come back healthy by itself, and I verify that the next day.
+- **Daily stop and start:** the server stops every evening and starts every morning by schedule. **EventBridge Scheduler** calls `ec2:StartInstances` and `ec2:StopInstances` directly, so no Lambda is needed. The platform must come back healthy by itself, and I verify that the next day.
 
 ---
 
@@ -195,6 +208,8 @@ Task-level breakdown: [wbs.md](wbs.md). Before each checkpoint, an evidence page
 | Week 2 is fully booked (40 of 40 h) | High / High | Start the DEV k3s manifests early (done 3 Dec); cut scope before cutting quality |
 | Trivy blocks on an unfixable base-image CVE | Medium / Low | Fail only on fixable HIGH and CRITICAL; documented `.trivyignore` with an expiry |
 | A secret leaks | Low / High | gitleaks in the pipeline; rotate at once and report (handbook §10) |
+| PROD public IP changes at every start (no Elastic IP), breaking the URL, the TLS certificate and the URL check | High / Medium | `<ip>.sslip.io` hostname printed by `make prod-url`; certificate re-issued after each start; the Lambda probe looks up the current IP; admin access by instance ID through SSM |
+| A service not on the guideline's list is refused (DynamoDB, AWS Budgets) | Medium / Low | Use only listed services: S3-native Terraform locking; Cost Explorer and Infracost instead of Budgets |
 
 ---
 
@@ -202,13 +217,21 @@ Task-level breakdown: [wbs.md](wbs.md). Before each checkpoint, an evidence page
 
 | Item | Assumption | Approx. per month |
 |---|---|---|
-| EC2 `t3a.medium` | Running about 9 h per working day, stopped otherwise | ≈ $7–9 |
-| EBS gp3 30 GB | Billed even while the instance is stopped | ≈ $2.5–3 |
-| Public IPv4 | Only while running | ≈ $1 |
-| ECR, S3, CloudWatch (7-day logs), SNS, SSM | Small volumes | ≈ $1–2 |
-| **Total** | | **≈ $12–15 per month** (check against my region's prices) |
+| EC2 `t3a.medium` | About 9 h per working day (≈ 200 h a month), stopped otherwise; standard CPU credits | ≈ $7.5 |
+| EBS gp3 30 GB | Billed even while the instance is stopped | ≈ $2.4 |
+| Public IPv4 | $0.005 an hour, only while running | ≈ $1 |
+| ECR and S3 | A few GB of images and backups, with lifecycle rules | ≈ $0.2–0.3 |
+| SSM (Session Manager, standard Parameter Store), EventBridge Scheduler, Lambda, SNS email, 2 CloudWatch alarms, S3 gateway endpoint | Free, or inside the free tier | $0 |
+| **Total** | | **≈ $11–12 per month** (≈ $36 if it ran 24/7; check against my region's prices) |
 
-How I keep it low: scheduled stop and start; no NAT gateway, load balancer or Elastic IP; lifecycle rules on ECR and S3; 7-day log retention; Cost Explorer checked twice a week; and destroying everything at handover. The Cost Report (WBS 4.4.1) compares this estimate with the actual bill.
+How I keep it low:
+- **Scheduled stop and start.** This is the biggest saving.
+- **No paid network extras:** no NAT gateway, load balancer, Elastic IP or interface endpoints.
+- **Standard CPU credits,** so there are no surprise charges.
+- **Lifecycle rules on ECR and S3:** keep the last 10 images, and expire backups after 14 days.
+- **Logs:** application logs go to Loki on the monitoring VM, not CloudWatch Logs, and the Lambda's logs are kept 7 days.
+- **Cost checks:** Cost Explorer twice a week and Infracost on Terraform changes. There is no AWS Budgets or billing alarm, because Budgets is not on the guideline's list and billing alarms exist only in `us-east-1`.
+- **Destroying everything at handover.** The Cost Report (WBS 4.4.1) compares this estimate with the actual bill.
 
 ---
 

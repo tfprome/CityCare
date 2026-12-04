@@ -184,7 +184,7 @@ BRD, WBS, Project Plan, Technical Specification v1 and first decision records.
 | 1.3.2 | **Finalise Work Breakdown Structure (WBS)**<br>Use the WBS sheet and diagram in this workbook. | Thu 3 Dec | 1 | Urgent | 10 | WBS in docs/ |
 | 1.3.3 | **Write Project Plan**<br>Scope, how each must-have is proven, timeline, risks, cost estimate, branching and versioning rules. | Thu 3 Dec | 3 | Urgent | 9, 10 | docs/plan.md |
 | 1.3.4 | **Write Technical Specification v1**<br>Target architecture (DEV VM with k3s, PROD k3s on EC2), tool choices, environments, data flow. | Thu 3 Dec – Fri 4 Dec | 3 | Urgent | 10 | docs/tech-spec.md v1 |
-| 1.3.5 | **Write first decision records (ADR 0001–0009)**<br>DB in-cluster, Vagrant+Ansible, k3s, Helm, Argo CD, ECR, Sealed Secrets, MinIO, Prometheus+Loki. | Fri 4 Dec | 2 | High | 10 | docs/adr/ committed |
+| 1.3.5 | **Write first decision records (ADR 0001–0009)**<br>DB in-cluster, Vagrant+Ansible, k3s, plain Kubernetes manifests (no Helm), Jenkins in the DEV VM, ECR, generated secrets (DEV) + SSM Parameter Store (PROD), MinIO, Prometheus+Loki from plain manifests. | Fri 4 Dec | 2 | High | 10 | docs/adr/ committed |
 
 #### 1.4  Data path test (2.5 h)
 
@@ -218,25 +218,26 @@ Image quality and app changes Kubernetes needs.
 | 2.1.1 | **Harden Dockerfiles**<br>npm ci, pinned base images, OCI labels, non-root nginx-unprivileged on 8080 for the frontend. | Mon 7 Dec | 2.5 | High | 3 | All images build reproducibly |
 | 2.1.2 | **Add /ready endpoints and graceful SIGTERM shutdown**<br>/ready checks DB and RabbitMQ; close HTTP server, DB pool and AMQP channel on SIGTERM. | Mon 7 Dec | 2 | High | 3, 4 | Probes pass; rolling restart drops no requests |
 
-#### 2.2  DEV environment on local VM (6 h)
+#### 2.2  DEV environment on local VM (8 h)
 
-Vagrant + Ansible + k3s, rebuilt with one command.
-
-| WBS | Task | Dates | Hours | Priority | Must-have | Done when |
-|---|---|---|---:|---|---|---|
-| 2.2.1 | **Vagrantfile and Ansible playbook installing k3s**<br>Single-node VM, fixed IP 192.168.56.10, nip.io hostnames. | Mon 7 Dec – Tue 8 Dec | 4 | Urgent | 1, 2 | vagrant up gives a working k3s node |
-| 2.2.2 | **Install MinIO, MailHog and Sealed Secrets controller in DEV**<br>Supporting services for backups, email and secrets. | Tue 8 Dec | 2 | High | 1, 7 | Pods running in DEV |
-
-#### 2.3  Helm chart for CityCare (13 h)
-
-One chart, values-dev and values-prod.
+Vagrant + Ansible + k3s, plus Jenkins, rebuilt with one command.
 
 | WBS | Task | Dates | Hours | Priority | Must-have | Done when |
 |---|---|---|---:|---|---|---|
-| 2.3.1 | **Helm templates for 7 app services**<br>Deployments, Services, probes on /health and /ready, resources, HPA for gateway and appointment-service. | Tue 8 Dec – Wed 9 Dec | 5 | Urgent | 3 | helm template renders; pods Ready in DEV |
-| 2.3.2 | **StatefulSets for MySQL, MongoDB and RabbitMQ**<br>PVCs, one DB and user per service, RabbitMQ Prometheus plugin enabled. | Wed 9 Dec | 3 | Urgent | 3 | Data survives pod restart |
-| 2.3.3 | **values-dev / values-prod and frontend-only Ingress**<br>Only the frontend is exposed; everything else ClusterIP. | Wed 9 Dec | 2 | High | 3, 7 | Only Ingress reachable from outside |
-| 2.3.4 | **Move secrets out of code into Sealed Secrets**<br>Remove fallback secrets from compose, config.py, init.sql and seed.js; services fail fast if missing. | Thu 10 Dec | 3 | Urgent | 7 | gitleaks finds nothing; app runs from sealed secrets |
+| 2.2.1 | **Vagrantfile and Ansible playbook installing k3s**<br>Single-node VM, fixed IP 192.168.56.10, nip.io hostnames. Until the VM exists, DEV runs on k3s in WSL (`k3s/dev`). | Mon 7 Dec – Tue 8 Dec | 4 | Urgent | 1, 2 | vagrant up gives a working k3s node |
+| 2.2.2 | **Install MinIO and MailHog in DEV**<br>Supporting services for backups and email. | Tue 8 Dec | 1 | High | 1 | Pods running in DEV |
+| 2.2.3 | **Jenkins in the DEV VM, as code**<br>Ansible installs Docker and Jenkins with JCasC and a plugin list. AWS/ECR credentials and the DEV and PROD kubeconfigs live in the Jenkins credential store, never in Git. Polls GitHub (the VM takes no inbound webhooks). | Tue 8 Dec | 3 | Urgent | 2, 4 | Jenkins comes up configured after vagrant up |
+
+#### 2.3  Kubernetes manifests for CityCare (12 h)
+
+Plain manifests (no Helm): `k3s/dev` and `k3s/prod`, applied with kubectl.
+
+| WBS | Task | Dates | Hours | Priority | Must-have | Done when |
+|---|---|---|---:|---|---|---|
+| 2.3.1 | **Manifests for 7 app services (k3s/dev)**<br>Deployments, Services, ConfigMaps, probes on /live and /health, resources, HPA for gateway and appointment-service. Started 3 Dec. | Tue 8 Dec – Wed 9 Dec | 4 | Urgent | 3 | kubectl apply succeeds; pods Ready in DEV |
+| 2.3.2 | **StatefulSets for MySQL, MongoDB and RabbitMQ**<br>PVCs, one DB and user per service (created by init scripts), RabbitMQ Prometheus plugin enabled. | Wed 9 Dec | 3 | Urgent | 3 | Data survives pod restart |
+| 2.3.3 | **k3s/prod variant and frontend-only Ingress**<br>ECR image references and PROD sizing; only the frontend is exposed, everything else ClusterIP. | Wed 9 Dec | 2 | High | 3, 7 | Only Ingress reachable from outside |
+| 2.3.4 | **Secrets out of code: generated in DEV, SSM Parameter Store in PROD**<br>Remove fallback secrets from compose, config.py, init.sql and seed.js; services fail fast if missing. DEV secrets generated on the cluster by deploy.sh; PROD secrets read from `/trainee-<id>/citycare/*` at deploy time. | Thu 10 Dec | 3 | Urgent | 7 | gitleaks finds nothing; both environments run with no secret in Git |
 
 #### 2.4  PROD on AWS with Terraform (8.5 h)
 
@@ -248,13 +249,13 @@ Everything tagged and named by the rules.
 | 2.4.2 | **Terraform: VPC, subnets, security groups, IAM, ECR, S3 buckets**<br>Assigned CIDR; required tags on every resource; budget alert. | Thu 10 Dec | 4 | Urgent | 1, 2, 9 | terraform apply clean; tags visible |
 | 2.4.3 | **Terraform + Ansible: EC2 node(s) running k3s**<br>Same Ansible role as DEV; SSM instead of open SSH. | Thu 10 Dec – Fri 11 Dec | 3 | Urgent | 1, 2, 7 | kubectl get nodes works on PROD |
 
-#### 2.5  Deploy to DEV and PROD (6.5 h)
+#### 2.5  Deploy to DEV and PROD (5.5 h)
 
-Same images, GitOps.
+Same images, applied with kubectl by script (from Jenkins from week 3).
 
 | WBS | Task | Dates | Hours | Priority | Must-have | Done when |
 |---|---|---|---:|---|---|---|
-| 2.5.1 | **Install Argo CD in DEV and PROD; one Application per environment**<br>Pull-based, so the DEV VM needs no inbound access. | Fri 11 Dec | 3 | Urgent | 2, 3 | Argo CD shows Synced/Healthy |
+| 2.5.1 | **deploy.sh per environment (kubectl apply; PROD through SSM port-forward)**<br>Applies `k3s/<env>`; reaches PROD's k3s API (6443) through an SSM port-forward, so no port is opened. | Fri 11 Dec | 2 | Urgent | 2, 3 | One command deploys DEV and PROD |
 | 2.5.2 | **Push images to ECR and deploy CityCare to DEV and PROD**<br>Same image tags in both environments. | Fri 11 Dec | 2 | Urgent | 1, 3 | App reachable in DEV and PROD |
 | 2.5.3 | **Makefile: up-dev, up-prod, destroy-prod; rebuild-from-zero test**<br>One command per environment. | Fri 11 Dec | 1.5 | High | 2 | Rebuild proven once |
 
@@ -264,13 +265,13 @@ Platform live.
 
 | WBS | Task | Dates | Hours | Priority | Must-have | Done when |
 |---|---|---|---:|---|---|---|
-| 2.6.1 | **Prepare Checkpoint 2 evidence page in Redmine**<br>Links to Terraform, Helm, Argo CD screenshots, both URLs. | Fri 11 Dec | 1 | Urgent | 10 | Evidence page published |
+| 2.6.1 | **Prepare Checkpoint 2 evidence page in Redmine**<br>Links to Terraform, the manifests, Jenkins, both URLs. | Fri 11 Dec | 1 | Urgent | 10 | Evidence page published |
 | 2.6.2 | **Checkpoint 2 review with client**<br> | Fri 11 Dec | 0.5 | Urgent | – | Platform live accepted |
 
 ### 3  Week 3 · Safe changes, visible health
 
 Tested, scanned CI/CD with approval and rollback; metrics, dashboards, alerts and an SLO.  
-**Dates:** Mon 14 Dec – Fri 18 Dec · **Checkpoint:** CP3 · Fri 18 Dec · **Estimate:** 30.5 h
+**Dates:** Mon 14 Dec – Fri 18 Dec · **Checkpoint:** CP3 · Fri 18 Dec · **Estimate:** 31.5 h
 
 #### 3.1  Tests and lint (7 h)
 
@@ -282,26 +283,26 @@ Needed for 'tested' in must-have 4.
 | 3.1.2 | **ruff and pytest for notification-service**<br>Handler dedup keys and mailer. | Mon 14 Dec | 1.5 | High | 4 | pytest passes in CI |
 | 3.1.3 | **API smoke test script**<br>register, login, list doctors, /api/health returns 200. | Mon 14 Dec | 1.5 | High | 4 | Script runs after each deploy |
 
-#### 3.2  CI/CD pipeline (10.5 h)
+#### 3.2  CI/CD pipeline (Jenkinsfile) (10.5 h)
 
-A change reaches PROD automatically and safely.
+A change reaches PROD automatically and safely, through one Jenkinsfile in the repo.
 
 | WBS | Task | Dates | Hours | Priority | Must-have | Done when |
 |---|---|---|---:|---|---|---|
-| 3.2.1 | **GitHub Actions per service with path filters: lint, test, build**<br>A change to one service builds only that service. | Tue 15 Dec | 3 | Urgent | 4 | Green pipeline per service |
-| 3.2.2 | **Security checks: Trivy image/dependency scan and gitleaks**<br>Fail the build on critical findings. | Tue 15 Dec | 1.5 | Urgent | 4, 7 | Scan results in pipeline |
-| 3.2.3 | **Push to ECR by commit SHA and update DEV via GitOps**<br>Pipeline bumps the image tag in values-dev; Argo CD syncs. | Tue 15 Dec | 2 | Urgent | 4 | Commit appears in DEV automatically |
-| 3.2.4 | **Promote the same digest to PROD with manual approval**<br>GitHub Environments approval gate after the DEV smoke test. | Thu 17 Dec | 2 | Urgent | 4 | Approved change live in PROD |
-| 3.2.5 | **Roll back a bad release without downtime**<br>maxUnavailable 0; Git revert / Argo CD rollback drill. | Thu 17 Dec | 2 | Urgent | 4 | Rollback recorded with zero failed requests |
+| 3.2.1 | **Jenkinsfile with a stage per service (changeset filter): lint, test, build**<br>`when { changeset 'services/<svc>/**' }`, so a change to one service builds only that service. | Tue 15 Dec | 3 | Urgent | 4 | Green pipeline per service |
+| 3.2.2 | **Security checks: Trivy image/dependency scan and gitleaks**<br>Jenkinsfile stages; fail the build on critical findings. | Tue 15 Dec | 1.5 | Urgent | 4, 7 | Scan results in pipeline |
+| 3.2.3 | **Push to ECR by commit SHA and deploy to DEV from Jenkins**<br>`kubectl set image` to the new SHA, then the smoke test (3.1.3). | Tue 15 Dec | 2 | Urgent | 4 | Commit appears in DEV automatically |
+| 3.2.4 | **Promote the same digest to PROD after Jenkins input approval**<br>`input` step after the DEV smoke test; deploys over the SSM port-forward. | Thu 17 Dec | 2 | Urgent | 4 | Approved change live in PROD |
+| 3.2.5 | **Roll back a bad release without downtime**<br>maxUnavailable 0; `kubectl rollout undo` or re-run the pipeline with the previous SHA; drill recorded. | Thu 17 Dec | 2 | Urgent | 4 | Rollback recorded with zero failed requests |
 
-#### 3.3  Observability (11.5 h)
+#### 3.3  Observability (12.5 h)
 
 Every service's health visible, with alerts.
 
 | WBS | Task | Dates | Hours | Priority | Must-have | Done when |
 |---|---|---|---:|---|---|---|
 | 3.3.1 | **Add /metrics and JSON logs with request id**<br>prom-client in Node, prometheus-fastapi-instrumentator in Python. | Tue 15 Dec | 3 | High | 5 | Metrics scraped by Prometheus |
-| 3.3.2 | **Deploy kube-prometheus-stack and Loki/Promtail via Argo CD**<br>Same in DEV and PROD; DB and RabbitMQ exporters. | Thu 17 Dec | 3 | Urgent | 5 | Grafana shows all targets up |
+| 3.3.2 | **Deploy kube-prometheus and Loki/Promtail from plain manifests**<br>Upstream kube-prometheus manifests and Loki single-binary + Promtail, applied with kubectl; same in DEV and PROD; DB and RabbitMQ exporters. | Thu 17 Dec | 4 | Urgent | 5 | Grafana shows all targets up |
 | 3.3.3 | **Grafana dashboards per service**<br>Requests, errors, latency, pods, queue depth. | Thu 17 Dec | 2 | High | 5 | Dashboard JSON in Git |
 | 3.3.4 | **Alert rules and Alertmanager routing; prove an alert fires**<br>Service down, crash loop, queue depth, disk; email or webhook. | Fri 18 Dec | 2 | Urgent | 5 | Alert received when a service is killed |
 | 3.3.5 | **Define and measure the SLO with burn-rate alerts**<br>e.g. 99.5% of /api requests succeed, p95 < 500 ms. | Fri 18 Dec | 1.5 | High | 5 | SLO panel in Grafana |
@@ -429,12 +430,12 @@ Release declaration and slides due.
 | # | Must-have | WBS elements |
 |---|---|---|
 | 1 | DEV and PROD copies | 2.2.1, 2.2.2, 2.4.2, 2.4.3, 2.5.2 |
-| 2 | Everything built from code | 1.1.1, 2.2.1, 2.4.1, 2.4.2, 2.4.3, 2.5.1, 2.5.3, 5.1.2 |
+| 2 | Everything built from code | 1.1.1, 2.2.1, 2.2.3, 2.4.1, 2.4.2, 2.4.3, 2.5.1, 2.5.3, 5.1.2 |
 | 3 | Containers on Kubernetes | 2.1.1, 2.1.2, 2.3.1, 2.3.2, 2.3.3, 2.5.1, 2.5.2 |
-| 4 | Automatic, safe, reversible releases | 2.1.2, 3.1.1, 3.1.2, 3.1.3, 3.2.1, 3.2.2, 3.2.3, 3.2.4, 3.2.5, 5.2.1 |
+| 4 | Automatic, safe, reversible releases | 2.1.2, 2.2.3, 3.1.1, 3.1.2, 3.1.3, 3.2.1, 3.2.2, 3.2.3, 3.2.4, 3.2.5, 5.2.1 |
 | 5 | Alerts before users notice | 3.3.1, 3.3.2, 3.3.3, 3.3.4, 3.3.5, 4.3.3 |
 | 6 | Backups, restore, recovery | 4.1.1, 4.1.2, 4.1.3, 4.5.2 |
-| 7 | Secure | 1.1.2, 2.2.2, 2.3.3, 2.3.4, 2.4.3, 3.2.2, 4.2.1, 4.2.2, 4.2.3 |
+| 7 | Secure | 1.1.2, 2.3.3, 2.3.4, 2.4.3, 3.2.2, 4.2.1, 4.2.2, 4.2.3 |
 | 8 | Daily business report | 1.4.1, 1.4.2, 4.3.1, 4.3.2, 4.3.3 |
 | 9 | Cost known and low | 1.3.3, 2.4.2, 4.4.1, 4.6.2, 5.3.2 |
 | 10 | Clear documents | 1.1.3, 1.3.1, 1.3.2, 1.3.3, 1.3.4, 1.3.5, 1.5.1, 2.6.1, 3.4.1, 4.5.1, 4.5.2, 4.5.3, 4.6.1, 5.2.2 |
@@ -443,5 +444,5 @@ Release declaration and slides due.
 
 - One person (Prome) does all the work, at 8 hours per working day.
 - Kickoff jobs (private repository, Redmine project) start on Wed 2 Dec, because the repository did not exist on 1 Dec.
-- Tool choices follow the architecture report: Vagrant + Ansible + k3s for DEV, k3s on EC2 with Terraform for PROD, one Helm chart, Argo CD, GitHub Actions, ECR, Sealed Secrets, kube-prometheus-stack + Loki, Databricks for the daily report.
+- Tool choices: Vagrant + Ansible + k3s for DEV, k3s on EC2 with Terraform for PROD, plain Kubernetes manifests (no Helm), Jenkins (one Jenkinsfile) running in the DEV VM, ECR, generated secrets in DEV and SSM Parameter Store in PROD, kube-prometheus + Loki from plain manifests, Databricks for the daily report.
 - Servers are stopped before Victory Day (16 Dec), Christmas (25 Dec) and weekends to keep costs down.
