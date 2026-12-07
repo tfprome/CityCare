@@ -1,0 +1,20 @@
+# The only way into CityCare from outside the cluster: k3s's built-in Traefik, to the frontend.
+# Every other Service is ClusterIP. The API is reached through the frontend's nginx at /api/.
+# No host rule: CityCare answers on the node's IP (in WSL: `hostname -I`, e.g. http://172.19.171.220).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: citycare
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: frontend, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port: { number: 80 }

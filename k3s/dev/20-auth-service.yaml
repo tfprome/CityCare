@@ -1,0 +1,87 @@
+# auth-service: users, login and JWTs (ARD-002). MongoDB database hcm_auth.
+# Secrets: app-shared (JWT_SECRET, INTERNAL_API_KEY) and auth-service (MONGO_URI, RABBITMQ_URL),
+# both created by deploy.sh.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-service-config
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: auth-service, app.kubernetes.io/part-of: citycare, environment: dev }
+data:
+  PORT: "4001"
+  JWT_EXPIRES_IN: 8h
+  TZ: Asia/Dhaka
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: auth-service, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  selector: { app.kubernetes.io/name: auth-service }
+  ports:
+    - { name: http, port: 4001, targetPort: 4001 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: auth-service, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: auth-service }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: auth-service, app.kubernetes.io/part-of: citycare, environment: dev }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: auth-service
+          image: citycare-hcm-auth-service:latest
+          # Images are imported into k3s by deploy.sh; never pull from a registry in DEV.
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: auth-service-config }
+            - secretRef: { name: app-shared }
+            - secretRef: { name: auth-service }
+          ports:
+            - { name: http, containerPort: 4001 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+          # /live answers as soon as the process runs; /health also checks the service's dependencies.
+          startupProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }

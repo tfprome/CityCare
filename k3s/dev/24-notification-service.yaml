@@ -1,0 +1,90 @@
+# notification-service (Python): emails and in-app notifications, background reminders (ARD-006).
+# MongoDB database hcm_notifications. Calls appointment-service, sends mail to MailHog.
+# Secrets: app-shared and notification-service (MONGO_URI, RABBITMQ_URL), created by deploy.sh.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notification-service-config
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: notification-service, app.kubernetes.io/part-of: citycare, environment: dev }
+data:
+  APPOINTMENT_SERVICE_URL: http://appointment-service:4003
+  SMTP_HOST: mailhog
+  SMTP_PORT: "1025"
+  REMINDER_HOURS: "24"
+  REMINDER_INTERVAL_SECONDS: "60"
+  TZ: Asia/Dhaka
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification-service
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: notification-service, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  selector: { app.kubernetes.io/name: notification-service }
+  ports:
+    - { name: http, port: 5000, targetPort: 5000 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification-service
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: notification-service, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: notification-service }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: notification-service, app.kubernetes.io/part-of: citycare, environment: dev }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: notification-service
+          image: citycare-hcm-notification-service:latest
+          # Images are imported into k3s by deploy.sh; never pull from a registry in DEV.
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: notification-service-config }
+            - secretRef: { name: app-shared }
+            - secretRef: { name: notification-service }
+          ports:
+            - { name: http, containerPort: 5000 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+          # /live answers as soon as the process runs; /health also checks the service's dependencies.
+          startupProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
