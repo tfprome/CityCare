@@ -1,6 +1,8 @@
 # CityCare on k3s: DEV environment
 
-These are the Kubernetes manifests for running CityCare on the DEV k3s cluster, which today is the k3s inside WSL. Everything runs in the namespace `citycare-dev`.
+These are the Kubernetes manifests for running CityCare on the DEV k3s cluster. Everything runs in the namespace `citycare-dev`.
+
+The DEV cluster is the Vagrant VM `citycare-dev` (192.168.56.50), built from the `Vagrantfile` in the repo root: see [DEV VM](#dev-vm). The k3s in WSL still works with the same commands.
 
 **No secret is stored in this folder or anywhere in git.** `deploy.sh` generates the secrets on the cluster the first time it runs.
 
@@ -25,6 +27,27 @@ Demo logins come from `services/auth-service/src/seed.js`: `admin@hcm.local` / `
 | `./deploy.sh --reimport` | Run after `docker compose build`: copies the new images into k3s and restarts the apps. |
 | `./deploy.sh --rotate-secrets` | Generates a new `JWT_SECRET` and `INTERNAL_API_KEY` and restarts the apps. This logs everyone out. |
 | `./destroy.sh` | Deletes the namespace: every pod, Secret and **database volume**. |
+
+## DEV VM
+
+One `vagrant up` (from the repo root, in PowerShell) builds the VM with Docker, k3s, Trivy, gitleaks and Jenkins. Jenkins is installed and configured as code (admin user, plugins, credentials) with **no job**, so nothing builds on its own.
+
+```powershell
+cd C:\WINDOWS\system32\vagrant; vagrant halt     # the old lab VM uses the same IP: stop it first
+cd <repo root>
+$env:JENKINS_ADMIN_PASSWORD = '<optional, generated if empty>'
+# optional, saved as Jenkins credentials for later: $env:GITHUB_USER, $env:GITHUB_TOKEN, $env:CITYCARE_SMOKE_PASSWORD
+vagrant up
+```
+
+| What | Where |
+|---|---|
+| Jenkins | http://192.168.56.50:8080 (user `admin`) |
+| CityCare | http://192.168.56.50 (after a deploy: `vagrant ssh` then `docker compose build` and `bash k3s/dev/deploy.sh` from `/vagrant`) |
+| kubectl | `vagrant ssh -c "kubectl -n citycare-dev get pods"` |
+| Size | 8 GB / 4 CPUs; override with `$env:CITYCARE_VM_MEMORY` (MB) and `$env:CITYCARE_VM_CPUS` |
+
+The setup lives in `vagrant/provision/*.sh` and is safe to re-run with `vagrant provision`. `vagrant destroy -f` followed by `vagrant up` rebuilds everything from code.
 
 ## Files
 
@@ -107,5 +130,4 @@ kubectl -n citycare-dev logs deploy/auth-service  # logs of one service
 
 - **Demo passwords in code:** the demo login passwords (`admin123`, `reception123`, `doctor123`) are hardcoded in `services/auth-service/src/seed.js`. They will move to a generated Secret with WBS task 2.3.4.
 - **Frontend runs as root:** the frontend uses the stock nginx image, which starts as root. It runs with a read-only filesystem and only the capabilities nginx needs. The follow-up is to switch to an unprivileged nginx image.
-- **Temporary setup:** this folder holds plain manifests for the WSL k3s. WBS 2.3 and 2.5 move them to a Helm chart with Sealed Secrets and Argo CD on the Vagrant VM.
 - **Egress is not restricted:** only incoming traffic is restricted. Outgoing traffic is open.

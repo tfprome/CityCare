@@ -1,0 +1,60 @@
+# CityCare DEV VM (WBS 2.2.1 and 2.2.3): one VM that hosts the DEV environment and Jenkins.
+#
+#   vagrant up          build the VM: Docker, k3s and Jenkins, fully configured (about 10 to 15 min)
+#   vagrant provision   run the setup again (safe to repeat)
+#   vagrant destroy -f  delete the VM; `vagrant up` rebuilds it from this file
+#
+# Secrets are read from your shell when you run `vagrant up` and never stored in Git.
+# PowerShell example:
+#   $env:JENKINS_ADMIN_PASSWORD = '...'   # optional: generated if empty (see the message after `up`)
+#   vagrant up
+# Optional, stored as Jenkins credentials for the pipeline later (skipped when empty):
+#   $env:GITHUB_USER / $env:GITHUB_TOKEN    read access to the private repo  -> credential "github"
+#   $env:CITYCARE_SMOKE_PASSWORD            DEV smoke-test login             -> credential "citycare-dev-smoke-user"
+# Jenkins is installed with no job, so nothing builds after `vagrant up`.
+#
+# Sizing: 8 GB / 4 CPUs (Jenkins + Docker builds + k3s with 3 data stores and 7 services).
+# Override with $env:CITYCARE_VM_MEMORY (MB) and $env:CITYCARE_VM_CPUS.
+
+VM_IP = "192.168.56.50"
+
+Vagrant.configure("2") do |config|
+  config.vm.box = "ubuntu/jammy64"
+  config.vm.box_version = "20241002.0.0"
+  config.vm.box_check_update = false
+  config.vm.hostname = "citycare-dev"
+  config.vm.boot_timeout = 600
+
+  # Windows reaches the VM directly: http://192.168.56.50 (CityCare), :8080 (Jenkins).
+  config.vm.network "private_network", ip: VM_IP
+
+  config.vm.provider "virtualbox" do |vb|
+    vb.name   = "citycare-dev"
+    vb.memory = (ENV["CITYCARE_VM_MEMORY"] || 8192).to_i
+    vb.cpus   = (ENV["CITYCARE_VM_CPUS"] || 4).to_i
+    vb.gui    = false
+  end
+
+  provision = "vagrant/provision"
+  config.vm.provision "base",      type: "shell", path: "#{provision}/10-base.sh"
+  config.vm.provision "docker",    type: "shell", path: "#{provision}/20-docker.sh"
+  config.vm.provision "k3s",       type: "shell", path: "#{provision}/30-k3s.sh", env: { "VM_IP" => VM_IP }
+  config.vm.provision "ci-tools",  type: "shell", path: "#{provision}/40-ci-tools.sh"
+  config.vm.provision "jenkins",   type: "shell", path: "#{provision}/50-jenkins.sh", env: {
+    "VM_IP"                   => VM_IP,
+    "JENKINS_ADMIN_PASSWORD"  => ENV["JENKINS_ADMIN_PASSWORD"].to_s,
+    "GITHUB_USER"             => ENV["GITHUB_USER"].to_s,
+    "GITHUB_TOKEN"            => ENV["GITHUB_TOKEN"].to_s,
+    "CITYCARE_SMOKE_USER"     => ENV["CITYCARE_SMOKE_USER"] || "admin@hcm.local",
+    "CITYCARE_SMOKE_PASSWORD" => ENV["CITYCARE_SMOKE_PASSWORD"].to_s,
+  }
+
+  config.vm.post_up_message = <<~MSG
+    CityCare DEV VM is up at #{VM_IP}
+      Jenkins:   http://#{VM_IP}:8080   (user admin, no job yet)
+                 generated password, if you did not set one:
+                 vagrant ssh -c "sudo cat /var/lib/jenkins/casc-secrets/admin-password"
+      CityCare:  http://#{VM_IP}        (after a deploy: bash /vagrant/k3s/dev/deploy.sh, or a Jenkins pipeline later)
+      kubectl:   vagrant ssh -c "kubectl -n citycare-dev get pods"
+  MSG
+end

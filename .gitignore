@@ -13,3 +13,18 @@ __pycache__/
 
 # Project requirement documents (local reference only)
 /req/
+
+# Vagrant VM state (holds the VM's SSH private key) and the Ubuntu box's boot log
+.vagrant/
+*-cloudimg-console.log
+
+# Terraform: local state (has resource ids and can contain secrets), variable values, provider binaries
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+
+# Data path evidence written by data/scripts/extract.sh
+/data/out/
