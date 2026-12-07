@@ -10,12 +10,6 @@ __pycache__/
 !.env.example
 *.bak
 
-# --- DevOps files: held back for a later push. Remove this block to commit them. ---
-Dockerfile
-.dockerignore
-docker-compose*.yml
-compose*.yml
-
 
 # Project requirement documents (local reference only)
 /req/

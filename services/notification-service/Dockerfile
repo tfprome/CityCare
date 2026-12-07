@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+ARG PYTHON_IMAGE=python:3.12-alpine
+
+# ---- Stage 1: build a self-contained virtualenv ----
+FROM ${PYTHON_IMAGE} AS build
+RUN python -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt \
+ && pip uninstall -y pip setuptools wheel || true
+
+# ---- Stage 2: runtime = Python + the venv only (no pip, no build files) ----
+FROM ${PYTHON_IMAGE}
+# The base image ships its own pip; nothing needs it at runtime, so remove it (smaller attack surface).
+RUN python -m pip uninstall -y pip setuptools wheel 2>/dev/null; \
+    rm -rf /usr/local/bin/pip* \
+ && addgroup -S -g 10001 app \
+ && adduser -S -u 10001 -G app -H app
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+COPY --from=build /opt/venv /opt/venv
+
+WORKDIR /app
+COPY --chown=10001:10001 app ./app
+
+# Numeric non-root user so Kubernetes can enforce runAsNonRoot.
+USER 10001
+EXPOSE 5000
+# uvicorn handles SIGTERM itself, so no init process is needed.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5000"]
