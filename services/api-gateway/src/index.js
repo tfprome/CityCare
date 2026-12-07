@@ -4,6 +4,7 @@ const morgan = require('morgan');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { createProxyMiddleware } = require('http-proxy-middleware');
+const { onShutdown, closeServer, isShuttingDown } = require('./lib/shutdown');
 
 const PORT = process.env.PORT || 8000;
 const SERVICES = {
@@ -32,7 +33,12 @@ app.use('/api/auth/login', rateLimit({ windowMs: 15 * 60_000, limit: 20, message
 
 // The gateway's own probes (it has no dependencies of its own). Not under /api, so not public via nginx.
 app.get('/live', (req, res) => res.json({ service: 'api-gateway', status: 'ok' }));
-app.get('/health', (req, res) => res.json({ service: 'api-gateway', status: 'ok' }));
+// 503 once SIGTERM is received, so Kubernetes stops sending traffic before the pod closes.
+app.get('/health', (req, res) =>
+  isShuttingDown()
+    ? res.status(503).json({ service: 'api-gateway', status: 'shutting-down' })
+    : res.json({ service: 'api-gateway', status: 'ok' })
+);
 
 // Aggregated health of every downstream service, including each one's dependency checks.
 app.get('/api/health', async (req, res) => {
@@ -73,4 +79,7 @@ for (const { paths, target } of ROUTES) {
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Route not found' }));
 
-app.listen(PORT, () => console.log(`[gateway] listening on ${PORT}`));
+const server = app.listen(PORT, () => console.log(`[gateway] listening on ${PORT}`));
+
+// SIGTERM: stop taking requests and let the ones in flight finish. No database or broker here.
+onShutdown('gateway', [['HTTP server', () => closeServer(server)]]);

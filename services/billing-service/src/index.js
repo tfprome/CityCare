@@ -4,6 +4,7 @@ const db = require('./db');
 const events = require('./lib/events');
 const { errorHandler } = require('./lib/http');
 const { healthRoutes } = require('./lib/health');
+const { onShutdown, closeServer } = require('./lib/shutdown');
 const { onAppointmentCompleted } = require('./invoicing');
 
 const PORT = process.env.PORT || 4004;
@@ -26,7 +27,14 @@ async function main() {
   app.use('/invoices', require('./routes/invoices'));
   app.use(errorHandler);
 
-  app.listen(PORT, () => console.log(`[billing] listening on ${PORT}`));
+  const server = app.listen(PORT, () => console.log(`[billing] listening on ${PORT}`));
+
+  // SIGTERM: stop taking requests, then close the broker and the database, in that order.
+  onShutdown('billing', [
+    ['HTTP server', () => closeServer(server)],
+    ['AMQP channel', events.close],
+    ['MySQL pool', () => db.pool.end()],
+  ]);
 }
 
 main().catch((err) => {

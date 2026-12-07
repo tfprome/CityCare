@@ -22,6 +22,11 @@ def ping(timeout_s: float = 2.0) -> bool:
         return False
 
 
+def close() -> None:
+    """Close the MongoDB client (graceful shutdown)."""
+    _client.close()
+
+
 def ensure_indexes() -> None:
     notifications.create_index([("userId", ASCENDING), ("createdAt", DESCENDING)])
     # Dedup key makes event handling idempotent (RabbitMQ redeliveries, repeated reminder scans).
