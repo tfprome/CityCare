@@ -28,5 +28,7 @@ COPY --chown=10001:10001 app ./app
 # Numeric non-root user so Kubernetes can enforce runAsNonRoot.
 USER 10001
 EXPOSE 5000
-# uvicorn handles SIGTERM itself, so no init process is needed.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5000"]
+# uvicorn handles SIGTERM itself, so no init process is needed: it stops taking requests,
+# waits for the ones in flight (at most 8 s, under Docker's 10 s stop timeout), then runs the
+# lifespan shutdown that stops the workers and closes RabbitMQ and MongoDB.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "5000", "--timeout-graceful-shutdown", "8"]

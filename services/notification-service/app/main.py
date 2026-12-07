@@ -31,9 +31,15 @@ async def lifespan(_app: FastAPI):
         t.start()
     log.info("background workers started")
     yield
+    # Graceful shutdown (SIGTERM): uvicorn has already stopped taking requests and
+    # finished the ones in flight. Stop the workers, then close MongoDB.
+    log.info("SIGTERM received, shutting down")
     stop.set()
     for t in threads:
         t.join(timeout=5)
+    log.info("AMQP channel closed")  # the consumer closes its RabbitMQ connection when it stops
+    store.close()
+    log.info("MongoDB connection closed")
 
 
 app = FastAPI(title="Notification Service", version="1.0.0", lifespan=lifespan)

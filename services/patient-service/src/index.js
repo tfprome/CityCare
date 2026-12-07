@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const events = require('./lib/events');
 const { errorHandler } = require('./lib/http');
 const { healthRoutes } = require('./lib/health');
+const { onShutdown, closeServer } = require('./lib/shutdown');
 const Patient = require('./models/Patient');
 
 const PORT = process.env.PORT || 4002;
@@ -48,7 +49,14 @@ async function main() {
   app.use('/internal', require('./routes/internal'));
   app.use(errorHandler);
 
-  app.listen(PORT, () => console.log(`[patients] listening on ${PORT}`));
+  const server = app.listen(PORT, () => console.log(`[patients] listening on ${PORT}`));
+
+  // SIGTERM: stop taking requests, then close the broker and the database, in that order.
+  onShutdown('patients', [
+    ['HTTP server', () => closeServer(server)],
+    ['AMQP channel', events.close],
+    ['MongoDB connection', () => mongoose.disconnect()],
+  ]);
 }
 
 main().catch((err) => {
