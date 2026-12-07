@@ -1,0 +1,183 @@
+name: citycare-hcm
+# Local run of the whole app. Every password comes from .env (copy .env.example, fill it in);
+# compose refuses to start if one is missing. Nothing secret is stored in this file.
+
+x-common-env: &common-env
+  TZ: ${TZ:-Asia/Dhaka}
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (see .env.example)}
+  INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env (see .env.example)}
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-hcm}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env (see .env.example)}@rabbitmq:5672
+
+x-node-health: &node-health
+  interval: 10s
+  timeout: 3s
+  retries: 12
+  start_period: 15s
+
+services:
+  # ---------------- Infrastructure ----------------
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env (see .env.example)}
+    ports: ["27018:27017"]
+    volumes: [mongo-data:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env (see .env.example)}
+      # Read by infra/mysql/01-service-users.sh to create one user per service on first start.
+      APPOINTMENT_DB_PASSWORD: ${APPOINTMENT_DB_PASSWORD:?set APPOINTMENT_DB_PASSWORD in .env (see .env.example)}
+      BILLING_DB_PASSWORD: ${BILLING_DB_PASSWORD:?set BILLING_DB_PASSWORD in .env (see .env.example)}
+      TZ: ${TZ:-Asia/Dhaka}
+    ports: ["3307:3306"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./infra/mysql/01-service-users.sh:/docker-entrypoint-initdb.d/01-service-users.sh:ro
+    healthcheck:
+      # Password read inside the container, never put on the command line.
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h localhost -uroot"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-hcm}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env (see .env.example)}
+    ports: ["5672:5672", "15672:15672"] # AMQP + management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    restart: unless-stopped
+    ports: ["1025:1025", "8025:8025"] # SMTP + web inbox
+
+  # ---------------- Business services ----------------
+  auth-service:
+    build: ./services/auth-service
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      PORT: 4001
+      MONGO_URI: mongodb://${MONGO_ROOT_USER:-root}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env (see .env.example)}@mongo:27017/hcm_auth?authSource=admin
+      JWT_EXPIRES_IN: 8h
+    depends_on:
+      mongo: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4001/health"]
+      <<: *node-health
+
+  patient-service:
+    build: ./services/patient-service
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      PORT: 4002
+      MONGO_URI: mongodb://${MONGO_ROOT_USER:-root}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env (see .env.example)}@mongo:27017/hcm_patients?authSource=admin
+    depends_on:
+      mongo: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4002/health"]
+      <<: *node-health
+
+  appointment-service:
+    build: ./services/appointment-service
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      PORT: 4003
+      MYSQL_URI: mysql://appointment_svc:${APPOINTMENT_DB_PASSWORD:?set APPOINTMENT_DB_PASSWORD in .env (see .env.example)}@mysql:3306/hcm_appointments
+      AUTH_SERVICE_URL: http://auth-service:4001
+      PATIENT_SERVICE_URL: http://patient-service:4002
+    depends_on:
+      mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      auth-service: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4003/health"]
+      <<: *node-health
+
+  billing-service:
+    build: ./services/billing-service
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      PORT: 4004
+      MYSQL_URI: mysql://billing_svc:${BILLING_DB_PASSWORD:?set BILLING_DB_PASSWORD in .env (see .env.example)}@mysql:3306/hcm_billing
+      APPOINTMENT_SERVICE_URL: http://appointment-service:4003
+      TAX_RATE: "0.05"
+      SERVICE_CHARGE: "100"
+    depends_on:
+      mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4004/health"]
+      <<: *node-health
+
+  notification-service:
+    build: ./services/notification-service
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+      MONGO_URI: mongodb://${MONGO_ROOT_USER:-root}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env (see .env.example)}@mongo:27017/hcm_notifications?authSource=admin
+      APPOINTMENT_SERVICE_URL: http://appointment-service:4003
+      SMTP_HOST: mailhog
+      SMTP_PORT: "1025"
+      REMINDER_HOURS: "24"
+      REMINDER_INTERVAL_SECONDS: "60"
+    depends_on:
+      mongo: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      mailhog: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      <<: *node-health
+
+  # ---------------- Edge ----------------
+  api-gateway:
+    build: ./services/api-gateway
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Dhaka}
+      PORT: 8000
+      AUTH_SERVICE_URL: http://auth-service:4001
+      PATIENT_SERVICE_URL: http://patient-service:4002
+      APPOINTMENT_SERVICE_URL: http://appointment-service:4003
+      BILLING_SERVICE_URL: http://billing-service:4004
+      NOTIFICATION_SERVICE_URL: http://notification-service:5000
+    ports: ["8000:8000"]
+    depends_on:
+      - auth-service
+      - patient-service
+      - appointment-service
+      - billing-service
+      - notification-service
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports: ["3000:80"]
+    depends_on: [api-gateway]
+
+volumes:
+  mongo-data:
+  mysql-data:
