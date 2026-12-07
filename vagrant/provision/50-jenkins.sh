@@ -11,7 +11,24 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 : "${VM_IP:?VM_IP is not set}"
 PLUGIN_MANAGER_VERSION=2.17.0
-PLUGINS="configuration-as-code workflow-aggregator pipeline-stage-view git credentials-binding plain-credentials timestamper"
+# Plugin IDs from plugins.jenkins.io; the plugin manager adds their dependencies and picks versions
+# that fit the installed Jenkins. Add or remove an ID here, then run `vagrant provision`.
+PLUGIN_LIST=(
+  # base: configuration as code, pipelines, Git, credentials
+  configuration-as-code workflow-aggregator git credentials-binding plain-credentials timestamper
+  pipeline-stage-view              # Pipeline Stage View
+  docker-plugin                    # Docker
+  docker-workflow                  # Docker Pipeline
+  generic-webhook-trigger          # Generic Webhook Trigger
+  dependency-check-jenkins-plugin  # OWASP Dependency-Check
+  sonar                            # SonarQube Scanner
+  htmlpublisher                    # HTML Publisher
+  build-history-manager            # Build History Manager (discarding build history)
+  email-ext                        # Email Extension
+  emailext-template                # Email Extension Template
+  role-strategy                    # Role-based Authorization Strategy (RBAC)
+)
+PLUGINS="${PLUGIN_LIST[*]}"
 
 JH=/var/lib/jenkins
 SECRETS=$JH/casc-secrets
