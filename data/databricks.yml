@@ -1,0 +1,41 @@
+# Databricks Asset Bundle for the CityCare daily data flow.
+# Today: the data path test (WBS 1.4.2). Later: bronze/silver/gold job and dashboard (WBS 4.3.2).
+#
+#   databricks bundle validate
+#   databricks bundle deploy                                 # creates schema, volume and job
+#   databricks bundle run path_test --params date=YYYY-MM-DD
+
+bundle:
+  name: citycare-data
+
+targets:
+  dev:
+    default: true
+    workspace:
+      host: https://dbc-1435ddca-f980.cloud.databricks.com # replace with your Free Edition workspace URL
+
+resources:
+  schemas:
+    citycare:
+      catalog_name: workspace
+      name: citycare
+      comment: CityCare daily business data
+
+  volumes:
+    raw:
+      catalog_name: workspace
+      schema_name: ${resources.schemas.citycare.name}
+      name: raw
+      volume_type: MANAGED
+      comment: Daily raw exports pushed from the platform (<table>/date=YYYY-MM-DD/)
+
+  jobs:
+    path_test:
+      name: citycare-path-test
+      parameters:
+        - name: date
+          default: "2026-12-04"
+      tasks:
+        - task_key: read_raw
+          notebook_task:
+            notebook_path: ./src/path_test.py
