@@ -4,6 +4,7 @@ const db = require('./db');
 const events = require('./lib/events');
 const { errorHandler } = require('./lib/http');
 const { healthRoutes } = require('./lib/health');
+const { onShutdown, closeServer } = require('./lib/shutdown');
 const doctors = require('./doctors');
 
 const PORT = process.env.PORT || 4003;
@@ -28,7 +29,14 @@ async function main() {
   app.use('/internal', require('./routes/internal'));
   app.use(errorHandler);
 
-  app.listen(PORT, () => console.log(`[appointments] listening on ${PORT}`));
+  const server = app.listen(PORT, () => console.log(`[appointments] listening on ${PORT}`));
+
+  // SIGTERM: stop taking requests, then close the broker and the database, in that order.
+  onShutdown('appointments', [
+    ['HTTP server', () => closeServer(server)],
+    ['AMQP channel', events.close],
+    ['MySQL pool', () => db.pool.end()],
+  ]);
 
   // Reconcile the doctor directory with auth-service (covers events missed before our queue existed,
   // or while this service was down). Runs at startup and then periodically.

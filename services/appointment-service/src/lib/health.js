@@ -3,7 +3,10 @@
 //               does not make Kubernetes restart every pod.
 //   GET /health readiness: runs every dependency check (2 s timeout each).
 //               200 {status:"ok"} when all are up, 503 {status:"degraded"} otherwise.
+//               503 {status:"shutting-down"} once SIGTERM is received, so Kubernetes stops
+//               sending traffic before the pod closes.
 const express = require('express');
+const { isShuttingDown } = require('./shutdown');
 
 const TIMEOUT_MS = 2000;
 
@@ -22,6 +25,7 @@ function healthRoutes(service, checks) {
   router.get('/live', (req, res) => res.json({ service, status: 'ok' }));
 
   router.get('/health', async (req, res) => {
+    if (isShuttingDown()) return res.status(503).json({ service, status: 'shutting-down' });
     const results = await Promise.all(
       Object.entries(checks).map(async ([name, check]) => {
         try {

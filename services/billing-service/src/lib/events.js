@@ -1,8 +1,10 @@
 // RabbitMQ helper: one topic exchange ("hcm.events") shared by every service.
 // Publishers emit domain events; each consumer owns a durable queue bound to the keys it cares about.
 const amqp = require('amqplib');
+const { isShuttingDown } = require('./shutdown');
 
 const EXCHANGE = 'hcm.events';
+let connection = null;
 let channel = null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -12,10 +14,13 @@ async function connect(url, retries = 30) {
     try {
       const conn = await amqp.connect(url);
       conn.on('close', () => {
-        // Let the container orchestrator restart us with a clean connection.
+        // Closed by us during a graceful shutdown: expected, not an error.
+        if (isShuttingDown()) return console.log('[events] RabbitMQ connection closed');
+        // Lost unexpectedly: let the container orchestrator restart us with a clean connection.
         console.error('[events] RabbitMQ connection closed, exiting');
         process.exit(1);
       });
+      connection = conn;
       channel = await conn.createChannel();
       await channel.assertExchange(EXCHANGE, 'topic', { durable: true });
       console.log('[events] connected to RabbitMQ');
@@ -42,27 +47,40 @@ function publish(routingKey, data) {
 }
 
 async function subscribe(queue, routingKeys, handler) {
-  await channel.assertQueue(queue, { durable: true });
-  for (const key of routingKeys) await channel.bindQueue(queue, EXCHANGE, key);
-  await channel.prefetch(10);
-  await channel.consume(queue, async (msg) => {
+  const ch = channel; // this consumer's channel, even after close() clears the module variable
+  await ch.assertQueue(queue, { durable: true });
+  for (const key of routingKeys) await ch.bindQueue(queue, EXCHANGE, key);
+  await ch.prefetch(10);
+  await ch.consume(queue, async (msg) => {
     if (!msg) return;
     const key = msg.fields.routingKey;
     try {
       const body = JSON.parse(msg.content.toString());
       console.log(`[events] <- ${key}`);
       await handler(body.data, key);
-      channel.ack(msg);
+      ch.ack(msg);
     } catch (err) {
+      // Channel closed by a shutdown while the handler ran: RabbitMQ redelivers the message.
+      if (isShuttingDown()) return;
       console.error(`[events] handler failed for ${key}: ${err.message}`);
       // Retry once, then drop to avoid poison-message loops.
-      channel.nack(msg, false, !msg.fields.redelivered);
+      ch.nack(msg, false, !msg.fields.redelivered);
     }
   });
   console.log(`[events] consuming ${queue} [${routingKeys.join(', ')}]`);
 }
 
-// True once connected. A closed connection exits the process (see connect), so no stale state.
+// True once connected. An unexpected close exits the process (see connect), so no stale state.
 const isConnected = () => channel !== null;
 
-module.exports = { connect, publish, subscribe, isConnected };
+// Graceful shutdown: close the channel (unacked messages go back to the queue), then the connection.
+async function close() {
+  const ch = channel;
+  const conn = connection;
+  channel = null;
+  connection = null;
+  if (ch) await ch.close();
+  if (conn) await conn.close();
+}
+
+module.exports = { connect, publish, subscribe, isConnected, close };

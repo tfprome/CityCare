@@ -1,0 +1,69 @@
+# RabbitMQ: the event bus between services (ARD-008).
+# The broker user comes from Secret "rabbitmq", created by deploy.sh.
+# The management UI (15672) is not exposed; use kubectl port-forward (see README).
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: rabbitmq, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: rabbitmq }
+  ports:
+    - { name: amqp, port: 5672, targetPort: 5672 }
+    - { name: management, port: 15672, targetPort: 15672 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: rabbitmq, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: rabbitmq }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: rabbitmq, app.kubernetes.io/part-of: citycare, environment: dev }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:3.13-management
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef: { name: rabbitmq }
+          env:
+            - { name: TZ, value: Asia/Dhaka }
+          ports:
+            - { name: amqp, containerPort: 5672 }
+            - { name: management, containerPort: 15672 }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/rabbitmq }
+          readinessProbe:
+            exec: { command: ["rabbitmq-diagnostics", "-q", "ping"] }
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            exec: { command: ["rabbitmq-diagnostics", "-q", "status"] }
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels: { app.kubernetes.io/name: rabbitmq, app.kubernetes.io/part-of: citycare, environment: dev }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 1Gi }
