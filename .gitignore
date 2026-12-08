@@ -19,3 +19,20 @@ compose*.yml
 
 # Project requirement documents (local reference only)
 /req/
+
+# Vagrant
+.vagrant/
+
+# Data evidence output
+data/out/
+
+# Terraform: state, plans, local settings, caches
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*-plan.txt
+*-plan.json
+terraform.tfvars
+.build/
+tfplan

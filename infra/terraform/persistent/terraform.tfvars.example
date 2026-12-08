@@ -1,0 +1,5 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+trainee_id  = "12345"
+region      = "us-east-1"
+az          = "us-east-1a"
+alert_email = "you@example.com"
