@@ -1,0 +1,109 @@
+#!/bin/bash
+# First-boot setup of the CityCare PROD node (rendered by Terraform, see ec2.tf).
+#   1. swapfile              safety net for the 4 GB node
+#   2. data volume           wait for it, format only if blank, mount at /var/lib/citycare-data
+#   3. ecr-credential-provider  the kubelet pulls from ECR with the node role (no pull secret)
+#   4. k3s                   single node, starts only after the data volume is mounted
+# The app itself is deployed later by k3s/prod/deploy.sh over SSM, not here.
+# Log: /var/log/citycare-user-data.log (also in: aws ec2 get-console-output --instance-id <id> --latest)
+# Safe to re-run if a step failed (every step is guarded): sudo bash /var/lib/cloud/instance/scripts/part-001
+set -euo pipefail
+exec > >(tee -a /var/log/citycare-user-data.log) 2>&1
+
+DATA_VOLUME_ID="${data_volume_id}"
+DATA_DIR=/var/lib/citycare-data
+SWAP_GB="${swap_size_gb}"
+K3S_CHANNEL="${k3s_channel}"
+K3S_VERSION="${k3s_version}"
+ECR_PROVIDER_VERSION="${ecr_credential_provider_version}"
+
+echo "==> $(date -Is) user_data start"
+
+# ---------------------------------------------------------------- 1. swap
+if [ ! -f /swapfile ]; then
+  echo "==> swapfile $SWAP_GB GB"
+  fallocate -l "$SWAP_GB"G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  echo 'vm.swappiness=10' > /etc/sysctl.d/90-citycare-swap.conf
+  sysctl -p /etc/sysctl.d/90-citycare-swap.conf
+fi
+
+# ---------------------------------------------------------------- 2. data volume
+# Nitro instances show EBS volumes as NVMe devices; the by-id link carries the volume ID.
+DEV_LINK="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$DATA_VOLUME_ID" | tr -d '-')"
+echo "==> waiting for data volume $DATA_VOLUME_ID"
+for _ in $(seq 1 120); do
+  [ -e "$DEV_LINK" ] && break
+  sleep 5
+done
+[ -e "$DEV_LINK" ] || { echo "ERROR: data volume $DATA_VOLUME_ID is not attached after 10 minutes" >&2; exit 1; }
+DEV=$(readlink -f "$DEV_LINK")
+
+# Format ONLY a blank disk. A disk with a filesystem holds PROD data from an earlier instance.
+if blkid "$DEV" >/dev/null 2>&1; then
+  echo "==> $DEV already has a filesystem: keeping the data"
+else
+  echo "==> $DEV is blank: creating ext4"
+  mkfs.ext4 -L citycare-data "$DEV"
+fi
+
+UUID=$(blkid -s UUID -o value "$DEV")
+mkdir -p "$DATA_DIR"
+grep -q "UUID=$UUID" /etc/fstab \
+  || echo "UUID=$UUID $DATA_DIR ext4 defaults,nofail,x-systemd.device-timeout=60s 0 2" >> /etc/fstab
+mountpoint -q "$DATA_DIR" || mount "$DATA_DIR"
+
+# One directory per StatefulSet, bound by the static PersistentVolumes in k3s/prod.
+# 999 is the user in the official mongo, mysql and rabbitmq images.
+for d in mongo mysql rabbitmq; do
+  mkdir -p "$DATA_DIR/$d"
+  chown 999:999 "$DATA_DIR/$d"
+  chmod 700 "$DATA_DIR/$d"
+done
+
+# ---------------------------------------------------------------- 3. ECR credential provider
+# k3s passes /var/lib/rancher/credentialprovider/{config.yaml,bin} to the kubelet when they exist.
+echo "==> ecr-credential-provider $ECR_PROVIDER_VERSION"
+mkdir -p /var/lib/rancher/credentialprovider/bin
+curl -fsSL --connect-timeout 15 --retry 5 -o /var/lib/rancher/credentialprovider/bin/ecr-credential-provider \
+  "https://artifacts.k8s.io/binaries/cloud-provider-aws/$ECR_PROVIDER_VERSION/linux/amd64/ecr-credential-provider-linux-amd64"
+chmod 755 /var/lib/rancher/credentialprovider/bin/ecr-credential-provider
+cat > /var/lib/rancher/credentialprovider/config.yaml <<'YAML'
+apiVersion: kubelet.config.k8s.io/v1
+kind: CredentialProviderConfig
+providers:
+  - name: ecr-credential-provider
+    matchImages:
+      - "*.dkr.ecr.*.amazonaws.com"
+    defaultCacheDuration: "12h"
+    apiVersion: credentialprovider.kubelet.k8s.io/v1
+YAML
+
+# ---------------------------------------------------------------- 4. k3s
+mkdir -p /etc/rancher/k3s /etc/systemd/system/k3s.service.d
+cat > /etc/rancher/k3s/config.yaml <<'YAML'
+write-kubeconfig-mode: "0600"
+YAML
+
+# After every boot (the daily start), k3s waits for the data volume, so no database starts on an empty disk.
+cat > /etc/systemd/system/k3s.service.d/10-citycare-data.conf <<UNIT
+[Unit]
+RequiresMountsFor=$DATA_DIR
+UNIT
+
+if ! systemctl is-active -q k3s; then
+  echo "==> k3s (channel $K3S_CHANNEL, version $${K3S_VERSION:-latest})"
+  curl -sfL --connect-timeout 15 --retry 5 https://get.k3s.io | INSTALL_K3S_CHANNEL="$K3S_CHANNEL" INSTALL_K3S_VERSION="$K3S_VERSION" sh -
+fi
+
+echo "==> waiting for the node"
+for _ in $(seq 1 60); do
+  k3s kubectl get nodes 2>/dev/null | grep -q ' Ready ' && break
+  sleep 5
+done
+k3s kubectl get nodes -o wide
+
+echo "==> $(date -Is) user_data done"
