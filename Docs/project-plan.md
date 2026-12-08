@@ -105,10 +105,10 @@ The monitoring VM is on my PC and PROD is in AWS, and nothing in PROD may be pub
 
 - **No public metrics port.** PROD runs a small in-cluster Prometheus in agent mode with short retention, plus the exporters, and exposes no port to the internet.
 - **SSM tunnel.** The monitoring VM keeps an **SSM port-forwarding session** open to PROD (a systemd service) and federates metrics and logs through it. The tunnel uses my IAM credentials and needs no open port.
-- **Backstop.** The monitoring VM is off when my PC is off, so two cheap AWS checks send **SNS email** instead. That way "PROD is down" is still reported while the monitoring VM is down.
-  - A **CloudWatch alarm** watches the EC2 status checks.
-  - A small **Lambda**, run every 5 minutes by EventBridge Scheduler, looks up the instance's current public IP and probes `/api/health`.
-  - Both stay inside the free tier. The Lambda's logs are kept 7 days.
+- **Backstop.** The monitoring VM is off when my PC is off, so two cheap checks send **SNS email** instead. That way "PROD is down" is still reported while the monitoring VM is down.
+  - A **CloudWatch alarm** watches the EC2 status checks (the server is dead).
+  - A small **health-alert CronJob** in k3s PROD calls `/api/health` through Traefik every 5 minutes. After 3 failures it publishes to SNS with its own role (`role-alert`, assumed from the node role). This replaced a Lambda probe on 8 Dec 2026: ingress is limited to the office IP while building, so a public probe can't reach the site.
+  - Both are free. Known gap: k3s itself down on a healthy server isn't reported while the PC is off.
 
 This trade-off is recorded in an ADR.
 
@@ -208,7 +208,7 @@ Task-level breakdown: [wbs.md](wbs.md). Before each checkpoint, an evidence page
 | Week 2 is fully booked (40 of 40 h) | High / High | Start the DEV k3s manifests early (done 3 Dec); cut scope before cutting quality |
 | Trivy blocks on an unfixable base-image CVE | Medium / Low | Fail only on fixable HIGH and CRITICAL; documented `.trivyignore` with an expiry |
 | A secret leaks | Low / High | gitleaks in the pipeline; rotate at once and report (handbook §10) |
-| PROD public IP changes at every start (no Elastic IP), breaking the URL, the TLS certificate and the URL check | High / Medium | `<ip>.sslip.io` hostname printed by `make prod-url`; certificate re-issued after each start; the Lambda probe looks up the current IP; admin access by instance ID through SSM |
+| PROD public IP changes at every start (no Elastic IP), breaking the URL, the TLS certificate and the URL check | High / Medium | `<ip>.sslip.io` hostname printed by `make prod-url`; certificate re-issued after each start; admin access by instance ID through SSM |
 | A service not on the guideline's list is refused (DynamoDB, AWS Budgets) | Medium / Low | Use only listed services: S3-native Terraform locking; Cost Explorer and Infracost instead of Budgets |
 
 ---
@@ -221,7 +221,7 @@ Task-level breakdown: [wbs.md](wbs.md). Before each checkpoint, an evidence page
 | EBS gp3 30 GB | Billed even while the instance is stopped | ≈ $2.4 |
 | Public IPv4 | $0.005 an hour, only while running | ≈ $1 |
 | ECR and S3 | A few GB of images and backups, with lifecycle rules | ≈ $0.2–0.3 |
-| SSM (Session Manager, standard Parameter Store), EventBridge Scheduler, Lambda, SNS email, 2 CloudWatch alarms, S3 gateway endpoint | Free, or inside the free tier | $0 |
+| SSM (Session Manager, standard Parameter Store), EventBridge Scheduler, SNS email, 1 CloudWatch alarm, S3 gateway endpoint | Free, or inside the free tier | $0 |
 | **Total** | | **≈ $11–12 per month** (≈ $36 if it ran 24/7; check against my region's prices) |
 
 How I keep it low:
@@ -229,7 +229,7 @@ How I keep it low:
 - **No paid network extras:** no NAT gateway, load balancer, Elastic IP or interface endpoints.
 - **Standard CPU credits,** so there are no surprise charges.
 - **Lifecycle rules on ECR and S3:** keep the last 10 images, and expire backups after 14 days.
-- **Logs:** application logs go to Loki on the monitoring VM, not CloudWatch Logs, and the Lambda's logs are kept 7 days.
+- **Logs:** application logs go to Loki on the monitoring VM, not CloudWatch Logs.
 - **Cost checks:** Cost Explorer twice a week and Infracost on Terraform changes. There is no AWS Budgets or billing alarm, because Budgets is not on the guideline's list and billing alarms exist only in `us-east-1`.
 - **Destroying everything at handover.** The Cost Report (WBS 4.4.1) compares this estimate with the actual bill.
 
