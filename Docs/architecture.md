@@ -43,13 +43,12 @@ flowchart LR
     direction TB
     ecr["ECR<br/>1 repo per service<br/>scan on push · immutable tags"]
     ssm["SSM<br/>Parameter Store · Session Manager"]
-    subgraph VPC["VPC · 1 public subnet · SG: 80/443 only"]
+    subgraph VPC["VPC · 1 public subnet · SG: 80/443 from allowed CIDRs (office IP while building)"]
       ec2["EC2 t3a.medium · gp3 30 GB<br/>k3s PROD · namespace citycare-prod"]
     end
     s3["S3<br/>iac-state · backup · data-raw"]
     sched["EventBridge Scheduler<br/>start 08:30 · stop 18:00"]
-    lambda["Lambda health probe"]
-    cw["CloudWatch<br/>metrics · alarms · Lambda logs"]
+    cw["CloudWatch<br/>EC2 status-check alarm"]
     sns["SNS topic<br/>email"]
   end
 
@@ -74,9 +73,7 @@ flowchart LR
   dbx -->|job / data check failed| mail
 
   sched -->|start / stop| ec2
-  sched -->|every 5 min| lambda
-  lambda -->|GET /api/health| ec2
-  lambda -->|metric + logs| cw
+  ec2 -->|health-alert CronJob: app down| sns
   ec2 -->|status checks, free| cw
   cw -->|alarm| sns
   sns --> mail
@@ -197,10 +194,9 @@ flowchart LR
 flowchart LR
   subgraph AWSB["AWS backstop: works with the PC off"]
     sc["EC2 status checks"] --> cw["CloudWatch"]
-    eb["EventBridge<br/>every 5 min, work hours"] --> lp["Lambda probe"]
-    lp -->|GET /api/health| app["PROD /api/health"]
-    lp -->|HealthCheckFailed metric + logs, 7 days| cw
-    cw --> al["Alarms<br/>node down · app down"]
+    cw --> al["Alarm<br/>node down"]
+    hc["health-alert CronJob in k3s PROD<br/>every 5 min · role-alert"] -->|GET /api/health via Traefik| app["PROD /api/health"]
+    hc -->|3 failures: sns:Publish| sns
   end
 
   subgraph PCM["Detailed: needs the PC on"]
@@ -219,10 +215,10 @@ flowchart LR
 |---|---|---|---|
 | Grafana / Prometheus / Loki | every service: health, latency, errors, logs, service level | in-cluster exporters, Promtail | free (runs on PC) |
 | CloudWatch alarm: node | is the EC2 alive? | AWS basic EC2 metrics (no agent) | free tier |
-| CloudWatch alarm: app | does `/api/health` answer through Traefik? | Lambda probe custom metric | free tier |
+| health-alert CronJob | does `/api/health` answer through Traefik? (app down) | in-cluster Job every 5 min → SNS (`role-alert`) | free |
 | Databricks notifications | did the daily data job or a data check fail? | Databricks job runs | free |
 
-Application logs are **not** sent to CloudWatch (ingestion is billed per GB); only the Lambda's own logs are, with 7-day retention. Alarms use `treat_missing_data = notBreaching` so the nightly stop does not raise alerts.
+Application logs are **not** sent to CloudWatch (ingestion is billed per GB). There is no public probe (Lambda): ingress is limited to the office IP while building, so the app is checked from inside the cluster (`k3s/prod/60-health-alert.yaml`). Known gap: k3s itself down on a healthy server isn't reported while the PC is off. Alarms use `treat_missing_data = notBreaching` so the nightly stop does not raise alerts.
 
 ---
 
@@ -271,7 +267,7 @@ flowchart TB
 ```
 
 - **No inbound admin ports.** Shell, `kubectl` and monitoring all go through SSM, opened outbound by the SSM agent.
-- The public IP changes every start (no Elastic IP), so all admin tooling uses the **instance ID**; the Lambda probe looks the IP up each run.
+- The public IP changes every start (no Elastic IP), so all admin tooling uses the **instance ID**.
 - The node's IAM role (with the trainee permissions boundary) allows only: SSM core, ECR read, `ssm:GetParameter` on `/trainee-<id>/citycare/*`, and its S3 buckets.
 
 ---
@@ -283,12 +279,12 @@ sequenceDiagram
   participant S as EventBridge Scheduler
   participant E as EC2
   participant K as k3s PROD
-  participant L as Lambda probe
+  participant H as health-alert CronJob
   S->>E: 08:30 StartInstances
   E->>K: k3s starts (systemd)
   K->>K: StatefulSets reattach PVCs, pods start
   loop every 5 min, 08:45–17:55
-    L->>K: GET /api/health
+    H->>K: GET /api/health via Traefik (alerts SNS after 3 failures)
   end
   K->>K: CronJobs: backup + data-extract (before stop)
   S->>E: 18:00 StopInstances
@@ -309,7 +305,8 @@ sequenceDiagram
 | ECR | AWS | images, one repo per service | `ecr.tf` |
 | S3 (iac-state, backup, data-raw) | AWS | state, backups, raw data | `s3.tf`, `bootstrap/` |
 | Parameter Store | AWS | PROD secrets (names in Terraform, values by script) | `ssm.tf` |
-| EventBridge, Lambda, CloudWatch, SNS | AWS | schedule, health probe, alarms, email | `schedule.tf` |
+| EventBridge, CloudWatch, SNS | AWS | stop/start schedule, status-check alarm, email | `schedule.tf`, `monitoring.tf` |
+| health-alert CronJob | k3s PROD | app-down alert to SNS | `k3s/prod/60-health-alert.yaml` |
 | k3s PROD | EC2 | runs every service | Ansible over SSM + `k3s/prod/` |
 | Databricks | SaaS (free) | daily business report | `data/` (Asset Bundles) |
 

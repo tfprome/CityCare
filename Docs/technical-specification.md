@@ -77,7 +77,7 @@ These constraints shaped every choice below. They come from the AWS guideline, t
 | Image registry | Amazon ECR | — |
 | Secrets | Generated in DEV; AWS SSM Parameter Store in PROD | — |
 | Security scanning | Trivy, gitleaks | — |
-| Monitoring | Prometheus, Grafana, Alertmanager, Loki (monitoring VM); CloudWatch + Lambda + SNS (backstop) | — |
+| Monitoring | Prometheus, Grafana, Alertmanager, Loki (monitoring VM); CloudWatch alarm + in-cluster health-alert CronJob + SNS (backstop) | — |
 | Backups | CronJob with `mysqldump` and `mongodump` → S3 (MinIO in DEV) | — |
 | Data platform | S3 raw → Databricks Free Edition (Unity Catalog Volume, Asset Bundles, Delta) | Databricks CLI ≥ 1.0 |
 | Cost control | EventBridge Scheduler stop/start, Cost Explorer, Infracost | — |
@@ -103,7 +103,7 @@ The application came from the client. Its services, languages and databases were
 
 - **Two languages, two storage types** (JavaScript and Python; MySQL and MongoDB) meet handbook §3.1 and show that the pipeline handles more than one toolchain.
 - **One database per service, each with its own database user**, which can reach only its own database. A leaked password exposes one database, not all of them (must-have 7).
-- **Every service exposes `/health`.** Kubernetes probes, smoke tests and the Lambda probe all reuse it.
+- **Every service exposes `/health`.** Kubernetes probes, smoke tests and the health-alert CronJob all reuse it.
 - **Stateless services.** Only the three data stores keep state, so the seven app Deployments can be restarted, scaled or rolled back freely.
 
 ---
@@ -218,11 +218,11 @@ The data bucket lives in a separate **persistent** stack (`infra/terraform/persi
 
 | | |
 |---|---|
-| **Decision** | **Prometheus, Grafana, Alertmanager and Loki** from upstream plain manifests on the monitoring VM. PROD runs only a Prometheus agent and Promtail, which send data through an **SSM tunnel**. A **backstop in AWS**: a CloudWatch alarm on EC2 status checks, and a Lambda run every 5 minutes by EventBridge that probes `/api/health`, both sending email through **SNS** |
+| **Decision** | **Prometheus, Grafana, Alertmanager and Loki** from upstream plain manifests on the monitoring VM. PROD runs only a Prometheus agent and Promtail, which send data through an **SSM tunnel**. A **backstop in AWS**: a CloudWatch alarm on EC2 status checks, and an in-cluster **health-alert CronJob** that calls `/api/health` through Traefik every 5 minutes, both sending email through **SNS**. The CronJob replaced a Lambda probe (8 Dec 2026): ingress is limited to the office IP while building, so a public probe can't reach the site |
 | **Alternatives** | kube-prometheus-stack inside each cluster; CloudWatch only |
 | **Why** | The full stack would take about 1 GB on the 4 GB PROD node. CloudWatch Logs is billed per GB ingested |
 | **Benefits** | Dashboards, a service level (SLO) and alerts for **both** environments in one place (must-have 5) · no metrics port is open on PROD · application logs cost nothing · "site down" is still reported when the PC is off · everything in AWS stays inside the free tier |
-| **Trade-offs** | Two alerting paths to maintain. Alarms use `treat_missing_data = notBreaching`, so the nightly stop does not raise false alarms |
+| **Trade-offs** | Two alerting paths to maintain. Alarms use `treat_missing_data = notBreaching`, so the nightly stop does not raise false alarms. k3s itself down on a healthy server isn't reported while the PC is off (the CronJob can't run) |
 
 ### 4.12 Backup and recovery
 
@@ -266,7 +266,7 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 4. **Test copy.** Jenkins deploys that digest to k3s DEV and runs the smoke tests.
 5. **Approve.** The engineer approves in Jenkins.
 6. **Release.** Jenkins opens an SSM tunnel and rolls the **same digest** out to PROD with zero downtime. If the rollout fails, it is undone.
-7. **Watch.** Prometheus, Loki and Grafana watch both environments. CloudWatch, the Lambda probe and SNS watch PROD even when the PC is off.
+7. **Watch.** Prometheus, Loki and Grafana watch both environments. The CloudWatch alarm, the health-alert CronJob and SNS watch PROD even when the PC is off.
 8. **Protect.** Nightly backups go to S3. Secrets stay in Parameter Store. Only ports 80 and 443 are open.
 9. **Learn from the data.** Each day's changes go to S3 raw and the Databricks Volume, and become the daily business report.
 10. **Save.** The server stops every evening and on weekends, and everything is destroyed with Terraform at handover.
@@ -280,7 +280,7 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 | Reproducible: nothing built by hand | Terraform, `user_data`, Vagrant, `k3s/<env>/` manifests, `deploy.sh`, Asset Bundles | 2 |
 | Same code in test and live | Build once, SHA tags, immutable ECR tags, deploy by digest | 1, 4 |
 | Zero-downtime releases with rollback | Rolling updates with `maxUnavailable: 0`, readiness probes, `rollout undo` | 4 |
-| Problems seen before customers | Prometheus, Grafana, Alertmanager, Loki; CloudWatch + Lambda + SNS backstop | 5 |
+| Problems seen before customers | Prometheus, Grafana, Alertmanager, Loki; CloudWatch alarm + health-alert CronJob + SNS backstop | 5 |
 | Recoverable | Nightly dumps to S3, scripted and timed restore, failure drills, self-healing after each start | 6 |
 | Secure | No secrets in Git, SSM Parameter Store, one database user per service, non-root images, NetworkPolicies, ports 80/443 only, SSM instead of SSH, Trivy, gitleaks, IAM permissions boundary | 7 |
 | Business data | S3 raw (write-once) → Volume → bronze/silver/gold, `MERGE`, data checks, failure email | 8 |
