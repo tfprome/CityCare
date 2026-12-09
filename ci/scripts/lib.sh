@@ -32,6 +32,19 @@ context_of() {
 
 image_of() { echo "${IMAGE_PREFIX}$1:$SHA"; }
 
+DEV_NS=citycare-dev
+
+# Prints why DEV needs a full deploy (delete DEV, then k3s/dev/deploy.sh), or nothing when DEV is
+# complete. Needs kubectl and KUBECONFIG for DEV; stops the script if the cluster cannot be reached.
+dev_full_reason() {
+  kubectl get --raw /readyz >/dev/null 2>&1 || die "kubectl cannot reach the DEV cluster (KUBECONFIG)"
+  kubectl get namespace "$DEV_NS" >/dev/null 2>&1 || { echo "DEV namespace $DEV_NS does not exist yet"; return 0; }
+  local have a missing=()
+  have=$(kubectl -n "$DEV_NS" get deployments -o name)
+  for a in "${APPS[@]}"; do grep -qx "deployment.apps/$a" <<<"$have" || missing+=("$a"); done
+  ((${#missing[@]} == 0)) || echo "DEV is incomplete (missing: ${missing[*]})"
+}
+
 # Sets the array LIST to the services to work on: the arguments if any, else reports/changed.txt.
 # Runs in the calling shell (not a subshell), so a bad name really stops the script.
 load_services() {
