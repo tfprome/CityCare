@@ -49,7 +49,7 @@ vagrant up
 | kubectl | `vagrant ssh -c "kubectl -n citycare-dev get pods"` |
 | Size | 8 GB / 4 CPUs; override with `$env:CITYCARE_VM_MEMORY` (MB) and `$env:CITYCARE_VM_CPUS` |
 
-The setup lives in `vagrant/provision/*.sh` and is safe to re-run with `vagrant provision`. `vagrant destroy -f` followed by `vagrant up` rebuilds everything from code.
+The setup lives in `vagrant/provision/*.sh` and is safe to re-run with `vagrant provision`. `vagrant destroy -f` followed by `vagrant up` rebuilds everything from code. A change to the VM settings in the `Vagrantfile` (memory, CPUs, DNS) needs `vagrant halt` then `vagrant up`; the VM and its data are kept.
 
 ## Files
 
@@ -133,3 +133,4 @@ kubectl -n citycare-dev logs deploy/auth-service  # logs of one service
 - **Demo passwords in code:** the demo login passwords (`admin123`, `reception123`, `doctor123`) are hardcoded in `services/auth-service/src/seed.js`. They will move to a generated Secret with WBS task 2.3.4.
 - **Frontend runs as root:** the frontend uses the stock nginx image, which starts as root. It runs with a read-only filesystem and only the capabilities nginx needs. The follow-up is to switch to an unprivileged nginx image.
 - **Egress is not restricted:** only incoming traffic is restricted. Outgoing traffic is open.
+- **`ErrImagePull` with `lookup ...: Try again`:** the VM's DNS dropped a lookup while images were downloading. The `Vagrantfile` makes the VM resolve DNS through Windows (`natdnshostresolver1`), and `deploy.sh` loads the mongo, mysql, rabbitmq and mailhog images one at a time with retries before it applies anything. If it still happens, check `nslookup registry-1.docker.io` in the VM and run `deploy.sh` again.

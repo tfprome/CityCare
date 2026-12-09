@@ -33,6 +33,9 @@ Vagrant.configure("2") do |config|
     vb.memory = (ENV["CITYCARE_VM_MEMORY"] || 8192).to_i
     vb.cpus   = (ENV["CITYCARE_VM_CPUS"] || 4).to_i
     vb.gui    = false
+    # Resolve DNS through the Windows host instead of VirtualBox's NAT DNS proxy, which drops
+    # lookups under load (image pulls failed with "lookup ...: Try again").
+    vb.customize ["modifyvm", :id, "--natdnshostresolver1", "on"]
   end
 
   provision = "vagrant/provision"
