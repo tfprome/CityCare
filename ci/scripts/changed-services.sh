@@ -10,10 +10,12 @@
 # services/<svc>/**  -> <svc>          frontend/**  -> frontend
 # Anything else (docs, k3s/, ci/, infra/) changes no image, so nothing is rebuilt for it.
 #
-# DEV full apply: when the DEV namespace does not exist yet (first build, rebuilt VM) or k3s/dev/**
-# changed, reports/dev-full.txt gets the reason and all 7 services are released. deploy-dev.sh then
-# runs k3s/dev/deploy.sh, which needs every image at this commit's tag. The namespace check runs
-# only when KUBECONFIG is set (the Jenkinsfile passes the DEV kubeconfig).
+# DEV full deploy (deploy-dev.sh deletes DEV, then runs k3s/dev/deploy.sh): reports/dev-full.txt gets
+# the reason and all 7 services are released, because deploy.sh needs every image at this commit's tag.
+#   - DEV does not exist or is incomplete (an app Deployment is missing): checked when KUBECONFIG is set
+#   - a k3s/dev manifest or script (*.yaml, *.sh) changed since the base (not README edits)
+#   - there is no base (first build, or the base is not in this clone)
+# A normal commit (DEV complete, k3s/dev unchanged) only releases the changed services.
 source "$(dirname "$0")/lib.sh"
 
 BASE=${1:-${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-}}
@@ -38,20 +40,21 @@ else
     | while read -r s; do [[ " ${APPS[*]} " == *" $s "* ]] && echo "$s"; done > "$OUT" || true
 fi
 
-# Does DEV need everything applied, not just new images?
+# Does DEV need a full deploy, not just new images?
 full=""
-if [[ -n ${KUBECONFIG:-} ]] && command -v kubectl >/dev/null \
-   && ! kubectl get namespace citycare-dev >/dev/null 2>&1; then
-  kubectl get --raw /readyz >/dev/null 2>&1 \
-    || die "cannot reach the DEV cluster with KUBECONFIG, so cannot tell if DEV exists"
-  full="DEV namespace citycare-dev does not exist yet"
-elif [[ $reason == "changes since"* ]] \
-   && git -C "$REPO_ROOT" diff --name-only "$BASE" HEAD | grep -q '^k3s/dev/'; then
-  full="k3s/dev manifests changed"
+if [[ -n ${KUBECONFIG:-} ]] && command -v kubectl >/dev/null; then
+  full=$(dev_full_reason)
+fi
+if [[ -z $full ]]; then
+  if [[ $reason == "changes since"* ]]; then
+    git -C "$REPO_ROOT" diff --name-only "$BASE" HEAD | grep -qE '^k3s/dev/.*\.(ya?ml|sh)$' && full="k3s/dev manifests changed"
+  elif [[ $reason != "BUILD_ALL is set" ]]; then
+    full="$reason"   # no base to compare with
+  fi
 fi
 if [[ -n $full ]]; then
   echo "$full" > "$FULL"
-  reason="$full: full DEV apply"
+  reason="$full: full DEV deploy"
   printf '%s\n' "${APPS[@]}" > "$OUT"
 fi
 

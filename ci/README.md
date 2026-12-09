@@ -15,11 +15,11 @@ The Jenkinsfile only sets the order of the stages. Each step is a script in `ci/
 
 | # | Stage | Script | What it proves | Must-have |
 |---|---|---|---|---|
-| 1 | Changes | `changed-services.sh` | Lists the services changed since the last successful build. A change to one service releases only that service. If DEV does not exist yet or `k3s/dev/**` changed, it lists all 7 and asks for a full DEV apply. | 4 |
+| 1 | Changes | `changed-services.sh` | Lists the services changed since the last successful build. A change to one service releases only that service. It lists all 7 and asks for a full DEV deploy when DEV does not exist or is incomplete, when a `k3s/dev` manifest or script changed, or on the first build. | 4 |
 | 2 | Secret scan | `secret-scan.sh` | gitleaks checks the new commits on every build. Any finding stops the release. | 7 |
 | 3 | Build | `build.sh` | Builds `citycare-hcm-<svc>:<sha>`. This is the **only** build. | 4 |
 | 4 | Image scan | `image-scan.sh` | Trivy fails the build on a CRITICAL vulnerability that has a fix. HIGH findings are reported. | 4, 7 |
-| 5 | Deploy DEV | `deploy-dev.sh` | Normally: copies the image into k3s, then runs `kubectl set image` and waits for the rollout. Full apply (first build, rebuilt VM, `k3s/dev/**` changed): runs `k3s/dev/deploy.sh` with these images, which creates the namespace, secrets and databases. A failure is undone. | 1, 4 |
+| 5 | Deploy DEV | `deploy-dev.sh` | Normally: copies the image into k3s, then runs `kubectl set image` and waits for the rollout. Full deploy (see row 1): deletes DEV (`k3s/dev/destroy.sh -y`, DEV data included), then runs `k3s/dev/deploy.sh` with these images: new namespace, secrets, databases and apps. A failed image rollout is undone; a failed full deploy is retried by the next build. | 1, 4 |
 | 6 | Smoke test DEV | `smoke-test.sh` | Checks `/health`, `/api/health`, login and `/api/doctors` through nginx. A failure puts the DEV images back. | 4 |
 | 7 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
 | 8 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
@@ -87,7 +87,7 @@ Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `
 
 ## Known limitations
 
-- **A change to `k3s/dev/**` rebuilds all 7 services**, because the full DEV apply sets every image to this commit's tag. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
+- **A full DEV deploy resets DEV:** its databases and secrets are created new (the seed users come back). It happens on the first build, when DEV is missing or incomplete, and when a `k3s/dev` manifest or script changes; those builds also rebuild all 7 services. A commit to one service only replaces that service. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
 - **No unit tests:** the testing gate is the smoke test (project decision).
 - **Releases run one at a time:** the approval step holds Jenkins' single executor until you answer, or for up to 8 hours.
 - **First release of a service:** there is no earlier image to roll back to.

@@ -8,10 +8,12 @@
 #   images  (normal) copy each new image from Docker into k3s (k3s has its own containerd), then
 #           `kubectl set image` on that Deployment only, and wait for the rollout. maxUnavailable 0
 #           in the manifests keeps the old pod serving until the new one is Ready.
-#   full    when DEV does not exist yet (namespace missing) or reports/dev-full.txt says so
-#           (k3s/dev/** changed, see changed-services.sh): run k3s/dev/deploy.sh with IMAGE_TAG=$SHA.
-#           It creates the namespace and secrets, starts the databases, applies every manifest and
-#           waits for every rollout. Needs all 7 images at $SHA (changed-services.sh lists all 7).
+#   full    when DEV does not exist, is incomplete (an app Deployment is missing), or
+#           reports/dev-full.txt asks for it (k3s/dev/** changed, first build: see changed-services.sh).
+#           Deletes DEV (k3s/dev/destroy.sh -y: namespace, pods, secrets, DEV data), then runs
+#           k3s/dev/deploy.sh with IMAGE_TAG=$SHA: new namespace and secrets, databases, every manifest,
+#           and waits for every rollout. Needs all 7 images at $SHA (checked before deleting anything).
+#           There is nothing to roll back to after a full deploy; the next build tries again.
 # If a rollout fails, the images that ran before (reports/dev-previous.txt) are put back and the
 # script fails. --rollback reads the same file (the Jenkinsfile calls it when the DEV smoke test fails).
 #
@@ -20,7 +22,7 @@
 source "$(dirname "$0")/lib.sh"
 need kubectl docker
 
-NS=citycare-dev
+NS=$DEV_NS
 PREVIOUS="$REPORTS/dev-previous.txt"
 
 current_image() { kubectl -n "$NS" get deployment "$1" -o jsonpath='{.spec.template.spec.containers[0].image}'; }
@@ -51,35 +53,25 @@ if [[ ${1:-} == --rollback ]]; then
 fi
 
 # ---------------------------------------------------------------- full mode
-full_reason=""
-if ! kubectl get namespace "$NS" >/dev/null 2>&1; then
-  kubectl get --raw /readyz >/dev/null 2>&1 || die "kubectl cannot reach the DEV cluster (KUBECONFIG)"
-  full_reason="namespace $NS does not exist yet"
-elif [[ -s $REPORTS/dev-full.txt ]]; then
-  full_reason=$(<"$REPORTS/dev-full.txt")
-fi
+full_reason=$(dev_full_reason)
+[[ -n $full_reason || ! -s $REPORTS/dev-full.txt ]] || full_reason=$(<"$REPORTS/dev-full.txt")
 
 if [[ -n $full_reason ]]; then
-  step "Full DEV apply ($full_reason) with images tagged $SHA"
+  step "Full DEV deploy ($full_reason) with images tagged $SHA"
+  # Check first: never delete DEV without everything needed to deploy it again.
   missing=()
   for svc in "${APPS[@]}"; do
     docker image inspect "$(image_of "$svc")" >/dev/null 2>&1 || missing+=("$svc")
   done
   ((${#missing[@]} == 0)) \
-    || die "a full DEV apply needs all 7 images at $SHA; missing: ${missing[*]}. Run the build with BUILD_ALL=true"
+    || die "a full DEV deploy needs all 7 images at $SHA; missing: ${missing[*]}. Run the build with BUILD_ALL=true"
 
-  # Remember what runs now (if DEV exists), so a failure can put it back.
-  : > "$PREVIOUS"
-  if kubectl get namespace "$NS" >/dev/null 2>&1; then
-    for svc in "${APPS[@]}"; do
-      before=$(current_image "$svc" 2>/dev/null) && echo "$svc $before" >> "$PREVIOUS"
-    done
-  fi
-
-  if ! IMAGE_PREFIX="$IMAGE_PREFIX" IMAGE_TAG="$SHA" bash "$REPO_ROOT/k3s/dev/deploy.sh"; then
-    rollback || true
-    die "the full DEV apply failed (see above). Look at: kubectl -n $NS get pods"
-  fi
+  : > "$PREVIOUS"   # DEV is replaced, so a smoke-test rollback has nothing to put back
+  step "Deleting the old DEV (namespace $NS)"
+  bash "$REPO_ROOT/k3s/dev/destroy.sh" -y
+  step "Deploying DEV from scratch"
+  IMAGE_PREFIX="$IMAGE_PREFIX" IMAGE_TAG="$SHA" bash "$REPO_ROOT/k3s/dev/deploy.sh" \
+    || die "the full DEV deploy failed (see above). Look at: kubectl -n $NS get pods; the next build deploys DEV again"
   exit 0
 fi
 
@@ -93,7 +85,7 @@ load_services "$@"; list=("${LIST[@]}")
 NEW="$REPORTS/dev-new.txt"
 : > "$NEW"
 for svc in "${list[@]}"; do
-  before=$(current_image "$svc") || die "deployment $svc is missing in $NS (run k3s/dev/deploy.sh once)"
+  before=$(current_image "$svc") || die "deployment $svc is missing in $NS. Run the build again (it will redeploy DEV) or with BUILD_ALL=true"
   img=$(image_of "$svc")
   if [[ $before == "$img" || $before == "docker.io/library/$img" ]]; then
     echo "same    $svc already runs $img"
