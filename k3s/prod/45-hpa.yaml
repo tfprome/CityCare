@@ -1,0 +1,39 @@
+# Autoscaling for the two busiest services: api-gateway (every request) and appointment-service
+# (bookings, called by billing and notification too). k3s ships metrics-server, so no extra install.
+# max 2: the node is one t3a.medium (4 GB), so there is room for one extra pod each, not more.
+# Scale-down waits 5 minutes so a short spike does not make pods come and go.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-gateway
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: api-gateway, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: api-gateway }
+  minReplicas: 1
+  maxReplicas: 2
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+  behavior:
+    scaleDown: { stabilizationWindowSeconds: 300 }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: appointment-service
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: appointment-service, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: appointment-service }
+  minReplicas: 1
+  maxReplicas: 2
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+  behavior:
+    scaleDown: { stabilizationWindowSeconds: 300 }

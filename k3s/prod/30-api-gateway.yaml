@@ -1,0 +1,89 @@
+# api-gateway: the single API entry point (ARD-001). Reached only from the frontend's nginx.
+# Needs no secrets: it only routes and rate-limits.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-config
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: api-gateway, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  PORT: "8000"
+  AUTH_SERVICE_URL: http://auth-service:4001
+  PATIENT_SERVICE_URL: http://patient-service:4002
+  APPOINTMENT_SERVICE_URL: http://appointment-service:4003
+  BILLING_SERVICE_URL: http://billing-service:4004
+  NOTIFICATION_SERVICE_URL: http://notification-service:5000
+  NODE_ENV: production
+  TZ: Asia/Dhaka
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: api-gateway, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  selector: { app.kubernetes.io/name: api-gateway }
+  ports:
+    - { name: http, port: 8000, targetPort: 8000 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: api-gateway, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  # No "replicas": the HPA in 45-hpa.yaml owns it, so a re-apply does not reset a scale-up.
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: api-gateway }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: api-gateway, app.kubernetes.io/part-of: citycare, environment: prod }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api-gateway
+          image: citycare-prod/api-gateway
+          # deploy.sh swaps in the ECR image by digest; the kubelet pulls it with the node role.
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: api-gateway-config }
+          ports:
+            - { name: http, containerPort: 8000 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+          # /live answers as soon as the process runs; /health also checks the service's dependencies.
+          startupProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 192Mi }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }

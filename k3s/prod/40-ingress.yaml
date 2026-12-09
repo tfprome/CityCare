@@ -1,0 +1,22 @@
+# The only way into CityCare from outside the cluster: k3s's built-in Traefik, to the frontend.
+# Every other Service is ClusterIP. The API is reached through the frontend's nginx at /api/.
+# No host rule: the public IP changes at every daily start (no Elastic IP) and no domain is allowed,
+# so CityCare answers on http://<public IP> (or <public IP>.sslip.io). Port 443 gets Traefik's
+# self-signed default certificate. The security group lets in only allowed_ingress_cidrs.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: citycare
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: frontend, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port: { number: 80 }

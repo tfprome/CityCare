@@ -1,0 +1,86 @@
+# patient-service: patient records (ARD-003). MongoDB database hcm_patients.
+# Secrets: app-shared and patient-service (MONGO_URI, RABBITMQ_URL), created by deploy.sh from SSM Parameter Store.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: patient-service-config
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: patient-service, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  PORT: "4002"
+  NODE_ENV: production
+  TZ: Asia/Dhaka
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: patient-service
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: patient-service, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  selector: { app.kubernetes.io/name: patient-service }
+  ports:
+    - { name: http, port: 4002, targetPort: 4002 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: patient-service
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: patient-service, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: patient-service }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: patient-service, app.kubernetes.io/part-of: citycare, environment: prod }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: patient-service
+          image: citycare-prod/patient-service
+          # deploy.sh swaps in the ECR image by digest; the kubelet pulls it with the node role.
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: patient-service-config }
+            - secretRef: { name: app-shared }
+            - secretRef: { name: patient-service }
+          ports:
+            - { name: http, containerPort: 4002 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+          # /live answers as soon as the process runs; /health also checks the service's dependencies.
+          startupProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: { path: /live, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }

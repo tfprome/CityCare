@@ -8,6 +8,8 @@ The DEV cluster is the Vagrant VM `citycare-dev` (192.168.56.50), built from the
 
 ## Quick start
 
+Once DEV exists, **Jenkins rolls new images out to it** (`ci/Jenkinsfile`, see `ci/README.md`). Use `deploy.sh` to create DEV and to apply changes to these manifests.
+
 ```bash
 # 1. Build the images once, from the repo root. They come out as citycare-hcm-<service>:latest.
 docker compose build
