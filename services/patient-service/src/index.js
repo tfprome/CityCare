@@ -24,7 +24,7 @@ async function onUserRegistered(data) {
         gender: data.gender || undefined,
       },
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
   );
   console.log(`[patients] profile ready for ${data.email}`);
 }

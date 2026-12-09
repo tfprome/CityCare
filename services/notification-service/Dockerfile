@@ -13,8 +13,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 # ---- Stage 2: runtime = Python + the venv only (no pip, no build files) ----
 FROM ${PYTHON_IMAGE}
 # The base image ships its own pip; nothing needs it at runtime, so remove it (smaller attack surface).
-RUN python -m pip uninstall -y pip setuptools wheel 2>/dev/null; \
-    rm -rf /usr/local/bin/pip* \
+# apk upgrade picks up Alpine security fixes released after the base image was built.
+RUN apk upgrade --no-cache \
+ && { python -m pip uninstall -y pip setuptools wheel 2>/dev/null; true; } \
+ && rm -rf /usr/local/bin/pip* \
  && addgroup -S -g 10001 app \
  && adduser -S -u 10001 -G app -H app
 ENV PATH=/opt/venv/bin:$PATH \

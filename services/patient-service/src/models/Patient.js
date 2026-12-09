@@ -37,9 +37,9 @@ const generateMrn = () =>
   'MRN-' + Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2, 5).toUpperCase();
 
 patientSchema.statics.generateMrn = generateMrn;
-patientSchema.pre('save', function (next) {
+// Mongoose 9: pre hooks no longer get next(); a sync function just returns.
+patientSchema.pre('save', function () {
   if (!this.mrn) this.mrn = generateMrn();
-  next();
 });
 
 patientSchema.index({ name: 'text', email: 'text', mrn: 'text' });
