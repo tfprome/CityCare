@@ -44,11 +44,33 @@ echo "cluster: $(kubectl config current-context), node(s): $(kubectl get nodes -
 
 # ---------------------------------------------------------------- 2. images
 # k3s runs its own containerd and cannot see Docker's images, so they are copied in.
-step "Making sure the app images are in k3s"
+# The database, broker and mail images are loaded the same way, one at a time and with retries,
+# before anything is applied: four parallel pulls by kubelet overload a flaky DNS (on the Vagrant VM
+# mongo failed with "lookup ...: Try again"). The manifests use IfNotPresent, so nothing is pulled later.
+step "Making sure the images are in k3s"
 node_images=$(kubectl get nodes -o jsonpath='{range .items[*].status.images[*]}{range .names[*]}{@}{"\n"}{end}{end}')
-in_k3s() { grep -qxF -e "$1" -e "docker.io/library/$1" <<<"$node_images"; }
+in_k3s() { grep -qxF -e "$1" -e "docker.io/library/$1" -e "docker.io/$1" <<<"$node_images"; }
+
+# Pulls an image with Docker, retrying with a growing pause.
+pull() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    echo "pull    $1 (attempt $attempt/5)"
+    docker pull --quiet "$1" >/dev/null && return 0
+    sleep $((attempt * 10))
+  done
+  die "could not pull $1 after 5 attempts. Check DNS and internet access: nslookup registry-1.docker.io"
+}
 
 to_import=()
+mapfile -t INFRA_IMAGES < <(sed -nE 's/^[[:space:]]*image:[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' 1[0-3]-*.yaml | sort -u)
+((${#INFRA_IMAGES[@]})) || die "no images found in 10-13*.yaml"
+for img in "${INFRA_IMAGES[@]}"; do
+  if in_k3s "$img"; then echo "ok      $img"; continue; fi
+  docker image inspect "$img" >/dev/null 2>&1 || pull "$img"
+  to_import+=("$img")
+done
+
 for app in "${APPS[@]}"; do
   img="${IMAGE_PREFIX}${app}:${IMAGE_TAG}"
   docker image inspect "$img" >/dev/null 2>&1 \
