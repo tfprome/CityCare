@@ -42,7 +42,10 @@ pipeline {
     stage('Changes') {
       steps {
         sh 'rm -rf reports && mkdir -p reports'
-        sh 'bash ci/scripts/changed-services.sh'
+        // The DEV kubeconfig lets it see whether DEV exists yet (if not: build all, full DEV apply).
+        withCredentials([file(credentialsId: 'k3s-dev-kubeconfig', variable: 'KUBECONFIG')]) {
+          sh 'bash ci/scripts/changed-services.sh'
+        }
         script {
           env.SHA = sh(script: 'git rev-parse --short=12 HEAD', returnStdout: true).trim()
           env.CHANGED = readFile('reports/changed.txt').trim().replace('\n', ' ')
