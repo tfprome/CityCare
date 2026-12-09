@@ -1,0 +1,145 @@
+// CityCare release pipeline: one commit on main → DEV → approval → PROD (must-have 4).
+//
+// The stages only put the steps in order; every step is a script in ci/scripts/ that also runs by hand.
+// Only the services changed since the last successful build are built and released, so a change to
+// one service reaches PROD on its own. The image is built once and that same image goes to DEV, ECR
+// and PROD. A failed rollout or smoke test puts the earlier images back.
+//
+// Job: one plain Pipeline job on main, "Pipeline script from SCM", script path ci/Jenkinsfile,
+// polling GitHub (the VM accepts no webhooks). Setup: ci/README.md.
+//
+// Credentials (Jenkins credential store only, never in git):
+//   k3s-dev-kubeconfig       file              kubeconfig of DEV k3s (JCasC, vagrant/provision/50-jenkins.sh)
+//   citycare-dev-smoke-user  username/password login used by the smoke tests (DEV and PROD)
+//   aws-citycare             username/password your own IAM access key ID / secret access key
+//                                              (ECR push and PROD deploy only)
+
+pipeline {
+  agent any
+
+  options {
+    disableConcurrentBuilds()          // one release at a time
+    timestamps()
+    buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '10'))
+    timeout(time: 10, unit: 'HOURS')   // covers the approval wait
+  }
+
+  triggers {
+    pollSCM('H/2 * * * *')
+  }
+
+  parameters {
+    booleanParam(name: 'BUILD_ALL', defaultValue: false,
+      description: 'Build and release all 7 services, not only the changed ones (first release, or after a base-image update).')
+  }
+
+  environment {
+    BUILD_ALL = "${params.BUILD_ALL}"
+    AWS_REGION = 'us-east-1'
+  }
+
+  stages {
+    stage('Changes') {
+      steps {
+        sh 'rm -rf reports && mkdir -p reports'
+        sh 'bash ci/scripts/changed-services.sh'
+        script {
+          env.SHA = sh(script: 'git rev-parse --short=12 HEAD', returnStdout: true).trim()
+          env.CHANGED = readFile('reports/changed.txt').trim().replace('\n', ' ')
+          currentBuild.description = env.CHANGED ? "${env.SHA}: ${env.CHANGED}" : "${env.SHA}: nothing to release"
+        }
+      }
+    }
+
+    // Runs on every commit, even with no service change: a secret in Terraform or k3s files counts too.
+    stage('Secret scan') {
+      steps {
+        sh 'bash ci/scripts/secret-scan.sh'
+      }
+    }
+
+    stage('Build') {
+      when { expression { env.CHANGED } }
+      steps {
+        sh 'bash ci/scripts/build.sh'
+      }
+    }
+
+    stage('Image scan') {
+      when { expression { env.CHANGED } }
+      steps {
+        sh 'bash ci/scripts/image-scan.sh'
+      }
+    }
+
+    stage('Deploy DEV') {
+      when { expression { env.CHANGED } }
+      steps {
+        withCredentials([file(credentialsId: 'k3s-dev-kubeconfig', variable: 'KUBECONFIG')]) {
+          sh 'bash ci/scripts/deploy-dev.sh'
+        }
+      }
+    }
+
+    stage('Smoke test DEV') {
+      when { expression { env.CHANGED } }
+      steps {
+        withCredentials([
+          file(credentialsId: 'k3s-dev-kubeconfig', variable: 'KUBECONFIG'),
+          usernamePassword(credentialsId: 'citycare-dev-smoke-user', usernameVariable: 'SMOKE_USER', passwordVariable: 'SMOKE_PASSWORD')
+        ]) {
+          // A failed smoke test puts the earlier DEV images back before the build fails.
+          sh 'bash ci/scripts/smoke-test.sh http://127.0.0.1 || { bash ci/scripts/deploy-dev.sh --rollback; exit 1; }'
+        }
+      }
+    }
+
+    // The only manual step (must-have 4). Abort = nothing goes to ECR or PROD.
+    stage('Approve PROD') {
+      when { expression { env.CHANGED } }
+      steps {
+        timeout(time: 8, unit: 'HOURS') {
+          input message: "Release ${env.SHA} to PROD?\nServices: ${env.CHANGED}\nDEV is running it and passed the smoke test.",
+                ok: 'Release to PROD'
+        }
+      }
+    }
+
+    stage('Push to ECR') {
+      when { expression { env.CHANGED } }
+      steps {
+        sh '''
+          for t in aws session-manager-plugin; do
+            command -v "$t" >/dev/null || { echo "ERROR: '$t' is not installed on the Jenkins VM (ci/README.md, 'Needed on the Jenkins VM')" >&2; exit 1; }
+          done
+        '''
+        withCredentials([usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+          sh 'bash ci/scripts/push-ecr.sh'
+        }
+      }
+    }
+
+    stage('Deploy PROD') {
+      when { expression { env.CHANGED } }
+      steps {
+        withCredentials([
+          usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY'),
+          usernamePassword(credentialsId: 'citycare-dev-smoke-user', usernameVariable: 'SMOKE_USER', passwordVariable: 'SMOKE_PASSWORD')
+        ]) {
+          // Deploy, smoke test and (on failure) rollback, all through one SSM tunnel.
+          sh 'bash ci/scripts/deploy-prod.sh'
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+      sh 'docker image prune -f >/dev/null 2>&1 || true'
+    }
+    success {
+      echo "Released ${env.SHA} (${env.CHANGED ?: 'no service changes'})"
+    }
+  }
+}
