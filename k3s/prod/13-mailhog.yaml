@@ -1,0 +1,55 @@
+# MailHog: the PROD mail sink. notification-service sends every email here and nothing leaves the cluster:
+# no third-party mail service is allowed (handbook 1.3) and SES is not on the AWS service list.
+# The web inbox (8025) is not exposed; use kubectl port-forward (see README).
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailhog
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: mailhog, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  selector: { app.kubernetes.io/name: mailhog }
+  ports:
+    - { name: smtp, port: 1025, targetPort: 1025 }
+    - { name: web, port: 8025, targetPort: 8025 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailhog
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: mailhog, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: mailhog }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mailhog, app.kubernetes.io/part-of: citycare, environment: prod }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: mailhog
+          image: mailhog/mailhog:v1.0.1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - { name: smtp, containerPort: 1025 }
+            - { name: web, containerPort: 8025 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          readinessProbe:
+            tcpSocket: { port: 1025 }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 1025 }
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }

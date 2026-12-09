@@ -1,0 +1,163 @@
+# health-alert: "the app is down" email, from inside the cluster (BR-05.4, infra/terraform/prod/monitoring.tf).
+#
+# Every 5 minutes a Job calls /api/health through Traefik, the same path a customer uses
+# (Traefik -> frontend nginx -> api-gateway -> every service and its database checks).
+# It emails only when the state CHANGES (ok -> down, down -> ok), so one incident means two emails,
+# not one every 5 minutes. The last state is kept in ConfigMap "health-alert-state".
+#
+# AWS access: the pod uses the node role through IMDSv2 (hop limit 2) only to assume role-alert, which
+# may do one thing: sns:Publish to the alert topic. deploy.sh fills in ALERT_ROLE_ARN and SNS_TOPIC_ARN
+# from `terraform output` (they are not secrets, but they hold the account ID, so they are not in git).
+#
+# Known gaps: k3s itself down is not reported (the Job cannot run); the EC2 status-check alarm covers a
+# dead server. Checks in the first 10 minutes after boot are skipped, so the morning start does not alert.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: health-alert
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+---
+# Holds only the last state ("ok" or "down"), written by the Job. No data here on purpose:
+# kubectl apply then leaves the Job's keys alone on every deploy.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: health-alert-state
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+---
+# The Job may read and patch its own state ConfigMap, and nothing else in the cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: health-alert
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [health-alert-state]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: health-alert
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: health-alert }
+subjects:
+  - { kind: ServiceAccount, name: health-alert, namespace: citycare-prod }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: health-alert-script
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  check.sh: |
+    #!/bin/bash
+    set -uo pipefail
+
+    # Skip right after boot: pods are still starting after the daily start.
+    up=$(cut -d. -f1 /proc/uptime)
+    if [ "$up" -lt 600 ]; then echo "node up ${up}s (< 600s): skipping"; exit 0; fi
+
+    # Two tries, 20 s apart, so a single slow answer is not an incident.
+    check() { curl -s -o /tmp/body -w '%{http_code}' --max-time 15 "$HEALTH_URL" || true; }
+    code=$(check)
+    if [ "$code" != 200 ]; then sleep 20; code=$(check); fi
+    if [ "$code" = 200 ]; then now=ok; else now=down; fi
+
+    sa=/var/run/secrets/kubernetes.io/serviceaccount
+    cm="https://kubernetes.default.svc/api/v1/namespaces/$(cat $sa/namespace)/configmaps/health-alert-state"
+    k8s() { curl -sS --fail --max-time 10 --cacert "$sa/ca.crt" -H "Authorization: Bearer $(cat $sa/token)" "$@"; }
+
+    prev=$(k8s "$cm" | grep -o '"state": *"[a-z]*"' | sed -E 's/.*"([a-z]+)"$/\1/')
+    prev=${prev:-ok}
+    echo "$(date -Is) HTTP $code -> $now (last: $prev)"
+    [ "$now" = "$prev" ] && exit 0
+
+    # The response names the services that are down. It holds no secrets or patient data.
+    body=$(head -c 1500 /tmp/body 2>/dev/null || true)
+    if [ "$now" = down ]; then
+      subject="[CityCare PROD] DOWN: /api/health answered HTTP $code"
+      text="CityCare PROD failed its health check at $(date -Is) (HTTP $code, twice, 20 s apart).\n\nResponse:\n${body:-<none>}\n\nRunbook: kubectl -n citycare-prod get pods; kubectl -n citycare-prod logs deploy/api-gateway"
+    else
+      subject="[CityCare PROD] RECOVERED: /api/health is OK again"
+      text="CityCare PROD answers its health check again at $(date -Is)."
+    fi
+
+    # role-alert, assumed with the node role from IMDS. Config is written to the emptyDir HOME.
+    mkdir -p "$HOME/.aws"
+    printf '[default]\nrole_arn = %s\ncredential_source = Ec2InstanceMetadata\nregion = %s\n' \
+      "$ALERT_ROLE_ARN" "$AWS_REGION" > "$HOME/.aws/config"
+    if ! aws sns publish --topic-arn "$SNS_TOPIC_ARN" --subject "$subject" \
+           --message "$(printf '%b' "$text")" --output text --query MessageId; then
+      echo "ERROR: could not publish to SNS; the state is not saved, so the next run tries again" >&2
+      exit 1
+    fi
+
+    k8s -X PATCH -H 'Content-Type: application/merge-patch+json' \
+      -d "{\"data\":{\"state\":\"$now\",\"since\":\"$(date -Is)\"}}" "$cm" >/dev/null \
+      || { echo "ERROR: could not save the state" >&2; exit 1; }
+    echo "alert sent: $now"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: health-alert
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  # After the nightly stop, missed runs are dropped instead of all running at once.
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 120
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: health-alert, app.kubernetes.io/part-of: citycare, environment: prod }
+        spec:
+          serviceAccountName: health-alert
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: check
+              image: amazon/aws-cli:2.43.5
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/check.sh"]
+              env:
+                - { name: HEALTH_URL, value: "http://traefik.kube-system.svc.cluster.local/api/health" }
+                - { name: ALERT_ROLE_ARN, value: "ALERT_ROLE_ARN" }
+                - { name: SNS_TOPIC_ARN, value: "SNS_TOPIC_ARN" }
+                - { name: AWS_REGION, value: us-east-1 }
+                - { name: HOME, value: /tmp }
+                - { name: TZ, value: Asia/Dhaka }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts:
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: tmp, mountPath: /tmp }
+              resources:
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 192Mi }
+          volumes:
+            - name: script
+              configMap: { name: health-alert-script }
+            - name: tmp
+              emptyDir: { sizeLimit: 32Mi }

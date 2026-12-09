@@ -1,0 +1,11 @@
+# Namespace for the CityCare PROD environment (the one EC2 node in AWS).
+# Pod Security: "baseline" is enforced; "restricted" is reported as warnings so gaps stay visible.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: citycare-prod
+  labels:
+    app.kubernetes.io/part-of: citycare
+    environment: prod
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted

@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Deploy CityCare to the PROD k3s node on AWS in one command. Safe to run again at any time.
+#
+#   ./deploy.sh --tag <sha>                 deploy every service at that commit SHA (ECR tag)
+#   ./deploy.sh --tag <sha> --only <a,b>    change only those services' images; the others keep theirs
+#   ./deploy.sh                             re-apply everything and keep the images that are running
+#   ./deploy.sh --refresh-kubeconfig        fetch the k3s kubeconfig again (after a rebuild of the node)
+#
+# How it reaches the cluster: no port is open on the server. The k3s API is forwarded through
+# SSM Session Manager to 127.0.0.1:$PROD_K8S_PORT (16443, so it never clashes with a local k3s on 6443).
+# The tunnel is opened here if it is not already up (and then closed when the script ends); an open
+# tunnel, for example from ci/scripts/deploy-prod.sh, is reused and left open. See lib/access.sh.
+#
+# Secrets: read from SSM Parameter Store (/trainee-<id>/citycare/*, created by infra/scripts/prod-secrets.sh)
+# into shell variables, then written as Kubernetes Secrets through a pipe. Never printed, never on
+# a command line, never on disk. SSM is the source of truth: the Secrets are rebuilt on every run.
+#
+# Images: PROD runs <account>.dkr.ecr.<region>.amazonaws.com/trainee-<id>-citycare-ecr-<app>@sha256:<digest>,
+# the same build that passed DEV. The kubelet pulls with the node role (ecr-credential-provider).
+#
+# Instance ID and alert ARNs: from the env, else `terraform output`, else the naming rule (lib/access.sh).
+# Needs: aws (v2) + session-manager-plugin, kubectl, curl; terraform is optional.
+# Env overrides: TRAINEE_ID (30256), AWS_REGION (us-east-1), PROD_K8S_PORT (16443),
+#   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod),
+#   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN.
+set -euo pipefail
+cd "$(dirname "$0")"
+# shellcheck source=lib/access.sh
+source lib/access.sh
+
+NS=citycare-prod
+PARAM_PATH="/trainee-${TRAINEE_ID}/citycare"
+APPS=(auth-service patient-service appointment-service billing-service notification-service api-gateway frontend)
+STATEFULSETS=(mongo mysql rabbitmq)
+TAG=""
+ONLY=""
+REFRESH_KUBECONFIG=false
+
+usage() { sed -n '2,24p' "$0"; }
+while (($#)); do
+  case "$1" in
+    --tag) TAG=${2:-}; shift 2 ;;
+    --only) ONLY=${2:-}; shift 2 ;;
+    --refresh-kubeconfig) REFRESH_KUBECONFIG=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+step() { printf '\n==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+[[ -z $TAG || $TAG =~ ^[0-9a-f]{7,40}$ ]] || die "--tag must be a commit SHA (7-40 hex characters), got '$TAG'"
+declare -A SELECTED=()
+if [[ -n $ONLY ]]; then
+  [[ -n $TAG ]] || die "--only needs --tag"
+  IFS=, read -r -a only_list <<<"$ONLY"
+  ((${#only_list[@]})) || die "--only needs at least one service"
+  for app in "${only_list[@]}"; do
+    [[ " ${APPS[*]} " == *" $app "* ]] || die "--only: '$app' is not one of: ${APPS[*]}"
+    SELECTED[$app]=1
+  done
+fi
+
+# ---------------------------------------------------------------- 1. preflight
+step "Checking tools and AWS"
+for tool in curl base64 sed; do
+  command -v "$tool" >/dev/null || die "'$tool' is not installed"
+done
+prod_resolve
+
+# ---------------------------------------------------------------- 2. cluster access
+step "Cluster access through SSM (127.0.0.1:$PROD_K8S_PORT)"
+trap prod_close_tunnel EXIT
+prod_open_tunnel
+if $REFRESH_KUBECONFIG; then prod_kubeconfig --refresh; else prod_kubeconfig; fi
+
+# ---------------------------------------------------------------- 3. images
+step "Images (ECR, by digest)"
+declare -A IMAGE
+current_image() {
+  kubectl -n "$NS" get deployment "$1" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true
+}
+for app in "${APPS[@]}"; do
+  repo="${PREFIX}-ecr-${app}"
+  if [[ -n $TAG && ( -z $ONLY || -n ${SELECTED[$app]:-} ) ]]; then
+    digest=$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$TAG" \
+      --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) \
+      || die "$repo has no image tagged $TAG (push it first: Jenkins, or docker push)"
+    IMAGE[$app]="${REGISTRY}/${repo}@${digest}"
+    echo "new     $app  $TAG  $digest"
+  else
+    img=$(current_image "$app")
+    [[ $img == "${REGISTRY}/${repo}@sha256:"* ]] \
+      || die "$app is not running an ECR image yet. Deploy everything once with --tag <sha>"
+    IMAGE[$app]=$img
+    echo "keep    $app  ${img##*@}"
+  fi
+done
+
+# Applies manifests, filling in the images and the alert ARNs.
+apply() {
+  local expr=(-e "s#value: \"ALERT_ROLE_ARN\"#value: \"${ALERT_ROLE_ARN}\"#" -e "s#value: \"SNS_TOPIC_ARN\"#value: \"${SNS_TOPIC_ARN}\"#")
+  for app in "${APPS[@]}"; do expr+=(-e "s#image: citycare-prod/${app}\$#image: ${IMAGE[$app]}#"); done
+  for f in "$@"; do sed "${expr[@]}" "$f" | kubectl apply -f -; done
+}
+
+# ---------------------------------------------------------------- 4. namespace and storage
+step "Namespace and data volumes"
+apply 00-namespace.yaml 05-storage.yaml
+# A Retained volume whose claim was deleted (destroy.sh) stays "Released" and never binds again
+# until the old claim's UID is cleared. The data on the disk is untouched.
+for sts in "${STATEFULSETS[@]}"; do
+  pv="citycare-prod-${sts}-data"
+  if [[ $(kubectl get pv "$pv" -o jsonpath='{.status.phase}') == Released ]]; then
+    kubectl patch pv "$pv" --type merge -p '{"spec":{"claimRef":{"uid":null,"resourceVersion":null}}}'
+  fi
+done
+
+# ---------------------------------------------------------------- 5. secrets
+step "Secrets from SSM Parameter Store ($PARAM_PATH)"
+names=(mongo-root-password auth-db-password patient-db-password notification-db-password
+       mysql-root-password appointment-db-password billing-db-password rabbitmq-password
+       jwt-secret internal-api-key)
+declare -A S
+while IFS=$'\t' read -r name value; do
+  S[${name##*/}]=$value
+done < <(aws ssm get-parameters --with-decryption --names "${names[@]/#/$PARAM_PATH/}" \
+           --query 'Parameters[].[Name,Value]' --output text)
+for n in "${names[@]}"; do
+  [[ -n ${S[$n]:-} ]] || die "SSM parameter $PARAM_PATH/$n is missing. Run infra/scripts/prod-secrets.sh"
+done
+
+# Reads KEY=value lines on stdin and applies them as Secret <name>.
+put_secret() {
+  kubectl -n "$NS" create secret generic "$1" --from-env-file=/dev/stdin --dry-run=client -o yaml \
+    | kubectl label --local -f - -o yaml app.kubernetes.io/part-of=citycare environment=prod \
+    | kubectl apply -f - | sed 's/^/        /'
+}
+
+printf '%s\n' "MONGO_INITDB_ROOT_USERNAME=root" "MONGO_INITDB_ROOT_PASSWORD=${S[mongo-root-password]}" \
+  "AUTH_DB_PASSWORD=${S[auth-db-password]}" "PATIENT_DB_PASSWORD=${S[patient-db-password]}" \
+  "NOTIFICATION_DB_PASSWORD=${S[notification-db-password]}" | put_secret mongo-admin
+printf '%s\n' "MYSQL_ROOT_PASSWORD=${S[mysql-root-password]}" \
+  "APPOINTMENT_DB_PASSWORD=${S[appointment-db-password]}" "BILLING_DB_PASSWORD=${S[billing-db-password]}" \
+  | put_secret mysql-admin
+printf '%s\n' "RABBITMQ_DEFAULT_USER=hcm" "RABBITMQ_DEFAULT_PASS=${S[rabbitmq-password]}" | put_secret rabbitmq
+printf '%s\n' "JWT_SECRET=${S[jwt-secret]}" "INTERNAL_API_KEY=${S[internal-api-key]}" | put_secret app-shared
+
+# Per-service secrets: each service gets only its own database user and the broker URL.
+amqp="amqp://hcm:${S[rabbitmq-password]}@rabbitmq:5672"
+mongo_uri() { echo "mongodb://$1:${S[$2]}@mongo:27017/$3?authSource=$3"; }
+mysql_uri() { echo "mysql://$1:${S[$2]}@mysql:3306/$3"; }
+
+printf '%s\n' "MONGO_URI=$(mongo_uri auth_svc auth-db-password hcm_auth)" "RABBITMQ_URL=$amqp" | put_secret auth-service
+printf '%s\n' "MONGO_URI=$(mongo_uri patient_svc patient-db-password hcm_patients)" "RABBITMQ_URL=$amqp" | put_secret patient-service
+printf '%s\n' "MONGO_URI=$(mongo_uri notification_svc notification-db-password hcm_notifications)" "RABBITMQ_URL=$amqp" | put_secret notification-service
+printf '%s\n' "MYSQL_URI=$(mysql_uri appointment_svc appointment-db-password hcm_appointments)" "RABBITMQ_URL=$amqp" | put_secret appointment-service
+printf '%s\n' "MYSQL_URI=$(mysql_uri billing_svc billing-db-password hcm_billing)" "RABBITMQ_URL=$amqp" | put_secret billing-service
+unset amqp S
+
+# ---------------------------------------------------------------- 6. infrastructure
+step "Databases, broker and mail sink"
+apply 10-mongo.yaml 11-mysql.yaml 12-rabbitmq.yaml 13-mailhog.yaml
+for sts in "${STATEFULSETS[@]}"; do kubectl -n "$NS" rollout status "statefulset/$sts" --timeout=300s; done
+kubectl -n "$NS" rollout status deployment/mailhog --timeout=180s
+
+# ---------------------------------------------------------------- 7. applications
+step "Applications, ingress, autoscaling, network policies and health alert"
+apply 2*-*.yaml 30-*.yaml 31-*.yaml 40-ingress.yaml 45-hpa.yaml 50-network-policies.yaml 60-health-alert.yaml
+
+failed=()
+for app in "${APPS[@]}"; do
+  kubectl -n "$NS" rollout status "deployment/$app" --timeout=300s || failed+=("$app")
+done
+
+# ---------------------------------------------------------------- 8. summary
+step "Status"
+kubectl -n "$NS" get pods -o wide
+if ((${#failed[@]})); then
+  echo
+  echo "Not ready: ${failed[*]}"
+  echo "Look at: KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS describe pod -l app.kubernetes.io/name=${failed[0]}"
+  echo "         KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS logs deploy/${failed[0]}"
+  echo "Undo:    KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS rollout undo deployment/${failed[0]}"
+  exit 1
+fi
+ip=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+cat <<EOF
+
+CityCare PROD is up:  http://$ip   (or http://$ip.sslip.io; the IP changes at every start)
+API health:           curl -s http://$ip/api/health
+kubectl:              keep a tunnel open with
+                        aws ssm start-session --target $INSTANCE_ID --document-name AWS-StartPortForwardingSession --parameters portNumber=6443,localPortNumber=$PROD_K8S_PORT
+                      then: KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS get pods
+EOF

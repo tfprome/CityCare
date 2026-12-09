@@ -1,0 +1,99 @@
+# MongoDB for auth-service, patient-service and notification-service.
+# Credentials come from Secret "mongo-admin", created by deploy.sh from SSM Parameter Store (never stored in this repo).
+# On first start (empty volume) the init script creates one readWrite user per database,
+# so each service can only touch its own data.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mongo-init
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: mongo, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  01-service-users.js: |
+    // Runs once, as the root user, when the data directory is empty.
+    // Passwords are read from the container environment (Secret "mongo-admin").
+    const users = [
+      { db: 'hcm_auth',          user: 'auth_svc',         pwd: process.env.AUTH_DB_PASSWORD },
+      { db: 'hcm_patients',      user: 'patient_svc',      pwd: process.env.PATIENT_DB_PASSWORD },
+      { db: 'hcm_notifications', user: 'notification_svc', pwd: process.env.NOTIFICATION_DB_PASSWORD },
+    ];
+    for (const u of users) {
+      if (!u.pwd) throw new Error(`missing password for ${u.user}`);
+      db.getSiblingDB(u.db).createUser({ user: u.user, pwd: u.pwd, roles: [{ role: 'readWrite', db: u.db }] });
+      print(`created ${u.user} on ${u.db}`);
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: mongo, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  clusterIP: None
+  selector: { app.kubernetes.io/name: mongo }
+  ports:
+    - { name: mongo, port: 27017, targetPort: 27017 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mongo
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: mongo, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  serviceName: mongo
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: mongo }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mongo, app.kubernetes.io/part-of: citycare, environment: prod }
+    spec:
+      automountServiceAccountToken: false
+      # Time for a clean database shutdown when the node is stopped at night.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: mongo
+          image: mongo:7
+          imagePullPolicy: IfNotPresent
+          # Small cache: PROD runs every service on one 4 GB node.
+          args: ["--wiredTigerCacheSizeGB", "0.25"]
+          envFrom:
+            - secretRef: { name: mongo-admin }
+          env:
+            - { name: TZ, value: Asia/Dhaka }
+          ports:
+            - { name: mongo, containerPort: 27017 }
+          volumeMounts:
+            - { name: data, mountPath: /data/db }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+          readinessProbe:
+            exec: { command: ["mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"] }
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            exec: { command: ["mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"] }
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 768Mi }
+      volumes:
+        - name: init
+          configMap: { name: mongo-init }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels: { app.kubernetes.io/name: mongo, app.kubernetes.io/part-of: citycare, environment: prod }
+      spec:
+        # Static PV on the persistent EBS data volume (05-storage.yaml); no dynamic provisioning.
+        storageClassName: citycare-data
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 4Gi }
