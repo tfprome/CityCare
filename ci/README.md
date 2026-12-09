@@ -1,0 +1,94 @@
+# CityCare CI/CD: Jenkins pipeline
+
+`ci/Jenkinsfile` takes one commit on `main` through DEV to PROD:
+
+1. It builds and scans only the services that changed.
+2. It deploys them to DEV and smoke-tests them there.
+3. It waits for **your approval**.
+4. It sends **the same image** to ECR and PROD.
+
+A failed rollout or smoke test puts the earlier images back.
+
+The Jenkinsfile only sets the order of the stages. Each step is a script in `ci/scripts/` that you can also run by hand from the repo root.
+
+## Stages
+
+| # | Stage | Script | What it proves | Must-have |
+|---|---|---|---|---|
+| 1 | Changes | `changed-services.sh` | Lists the services changed since the last successful build. A change to one service releases only that service. | 4 |
+| 2 | Secret scan | `secret-scan.sh` | gitleaks checks the new commits on every build. Any finding stops the release. | 7 |
+| 3 | Build | `build.sh` | Builds `citycare-hcm-<svc>:<sha>`. This is the **only** build. | 4 |
+| 4 | Image scan | `image-scan.sh` | Trivy fails the build on a CRITICAL vulnerability that has a fix. HIGH findings are reported. | 4, 7 |
+| 5 | Deploy DEV | `deploy-dev.sh` | Copies the image into k3s, then runs `kubectl set image` and waits for the rollout. A failure is undone. | 1, 4 |
+| 6 | Smoke test DEV | `smoke-test.sh` | Checks `/health`, `/api/health`, login and `/api/doctors` through nginx. A failure puts the DEV images back. | 4 |
+| 7 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
+| 8 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
+| 9 | Deploy PROD | `deploy-prod.sh` | Runs `k3s/prod/deploy.sh --tag <sha> --only <services>`, then the smoke test through the SSM tunnel. A failure puts the earlier images back. | 4 |
+
+When no service changed (docs, Terraform, `k3s/`, `ci/`), only stages 1–2 run. The build is still green: there is nothing to release.
+
+Reports (`reports/`) are archived on each build page: `changed.txt`, `gitleaks.json`, `trivy-<svc>.txt`, `ecr-digests.txt`, and the earlier and new images.
+
+## The same build in DEV and PROD
+
+The image is built once in stage 3. DEV runs it as `citycare-hcm-<svc>:<sha>`. Stage 8 pushes **that** image to ECR under the same `<sha>`, and PROD runs it by digest (`…-ecr-<svc>@sha256:…`). To check:
+
+```bash
+kubectl -n citycare-dev  get deploy <svc> -o jsonpath='{..image}'     # citycare-hcm-<svc>:<sha>
+aws ecr describe-images --repository-name trainee-30256-citycare-ecr-<svc> --image-ids imageTag=<sha> --query 'imageDetails[0].imageDigest'
+KUBECONFIG=~/.kube/citycare-prod.yaml kubectl -n citycare-prod get deploy <svc> -o jsonpath='{..image}'   # same digest
+```
+
+## Credentials
+
+They live only in the Jenkins credential store, never in git, the Jenkinsfile or a log.
+
+| ID | Type | What | Used in |
+|---|---|---|---|
+| `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s. Already created by JCasC. | stages 5–6 |
+| `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local`. Created by JCasC when `CITYCARE_SMOKE_PASSWORD` is set at `vagrant up`. | stages 6, 9 |
+| `aws-citycare` | username/password | **Your own** IAM access key ID (username) and secret access key (password) | stages 8–9 |
+
+PROD runs the same demo users as DEV (`seed.js`), so one smoke login serves both.
+
+## Needed on the Jenkins VM (to be provisioned later)
+
+Vagrant provisioning for these is not done yet. Until it is, stages 1–7 work, and stage 8 stops with a message naming what's missing.
+
+- **AWS CLI v2** and the **Session Manager plugin** (`session-manager-plugin`).
+- The Jenkins credential **`aws-citycare`**, as above.
+- The job itself. The plan is to create it as code with `job-dsl` in JCasC. Until then, create it by hand:
+  *New Item* → name `citycare`, type **Pipeline** → *Pipeline script from SCM* → Git `https://github.com/tfprome/CityCare.git`, credentials `github`, branch `*/main`, script path `ci/Jenkinsfile`. Polling (`H/2 * * * *`) comes from the Jenkinsfile after the first run.
+
+Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `docker` group), k3s and `kubectl`, Trivy, gitleaks, and the sudoers rule for `k3s ctr images import -`.
+
+## First run
+
+1. DEV must exist once: `bash k3s/dev/deploy.sh` in the VM. The pipeline changes images. It does not create the environment.
+2. PROD must exist: Terraform `prod/` applied, and the SSM secrets present (`infra/scripts/prod-secrets.sh`).
+3. Run the job with **`BUILD_ALL=true`**. All 7 services are built, pushed and deployed to PROD at one SHA. After that, normal commits release only what changed.
+
+## Everyday use
+
+- **Release:** merge to `main`. Within 2 minutes the job starts. Check DEV, then click **Release to PROD** on the build page.
+- **Don't release:** click **Abort** at the approval. DEV keeps the new version and PROD keeps the old one. The next successful build includes these changes again.
+- **Roll back PROD by hand** (no downtime: `maxUnavailable: 0`):
+  ```bash
+  KUBECONFIG=~/.kube/citycare-prod.yaml kubectl -n citycare-prod rollout undo deployment/<svc>
+  # or a chosen earlier commit:
+  k3s/prod/deploy.sh --tag <older sha> --only <svc>
+  ```
+- **Run one step by hand** (repo root):
+  ```bash
+  ci/scripts/build.sh auth-service
+  ci/scripts/image-scan.sh auth-service
+  SMOKE_USER=... SMOKE_PASSWORD=... ci/scripts/smoke-test.sh http://192.168.56.50
+  ```
+
+## Known limitations
+
+- **DEV manifest changes are not applied by the pipeline.** `k3s/dev/deploy.sh` resets the images to `:latest`, so the pipeline only changes images. After editing `k3s/dev/*.yaml`, run `k3s/dev/deploy.sh` by hand. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
+- **No unit tests:** the testing gate is the smoke test (project decision).
+- **Releases run one at a time:** the approval step holds Jenkins' single executor until you answer, or for up to 8 hours.
+- **First release of a service:** there is no earlier image to roll back to.
+- **MFA:** if the account requires MFA for API calls, stages 8–9 are refused and print the AWS error.
