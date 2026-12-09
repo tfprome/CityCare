@@ -15,6 +15,6 @@
     "jsonwebtoken": "^9.0.2",
     "amqplib": "^0.10.5",
     "bcryptjs": "^2.4.3",
-    "mongoose": "^8.9.5"
+    "mongoose": "^9.13.3"
   }
 }

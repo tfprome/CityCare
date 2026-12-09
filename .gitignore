@@ -13,6 +13,7 @@ __pycache__/
 
 # Project requirement documents (local reference only)
 /req/
+reports/
 
 # Vagrant
 .vagrant/

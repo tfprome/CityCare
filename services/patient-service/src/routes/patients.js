@@ -23,7 +23,7 @@ router.put(
   '/me',
   authorize('patient'),
   asyncHandler(async (req, res) => {
-    const patient = await Patient.findOneAndUpdate({ userId: req.user.id }, { $set: pick(req.body || {}) }, { new: true, runValidators: true });
+    const patient = await Patient.findOneAndUpdate({ userId: req.user.id }, { $set: pick(req.body || {}) }, { returnDocument: 'after', runValidators: true });
     if (!patient) throw httpError(404, 'Profile not found');
     res.json(patient);
   })
