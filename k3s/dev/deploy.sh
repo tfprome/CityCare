@@ -59,10 +59,12 @@ done
 if ((${#to_import[@]})); then
   command -v k3s >/dev/null || die "k3s is not installed on this machine, cannot import images"
   echo "Importing ${#to_import[@]} image(s) into k3s (needs sudo)..."
-  sudo -v
+  # Jenkins has a NOPASSWD sudoers rule for exactly this command (vagrant/provision/50-jenkins.sh),
+  # so it must not be asked for a password; a person is asked once.
+  if sudo -n -l k3s ctr images import - >/dev/null 2>&1; then SUDO=(sudo -n); else SUDO=(sudo); sudo -v; fi
   for img in "${to_import[@]}"; do
     echo "import  $img"
-    docker save "$img" | sudo k3s ctr images import - >/dev/null
+    docker save "$img" | "${SUDO[@]}" k3s ctr images import - >/dev/null
   done
 fi
 

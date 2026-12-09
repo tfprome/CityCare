@@ -15,11 +15,11 @@ The Jenkinsfile only sets the order of the stages. Each step is a script in `ci/
 
 | # | Stage | Script | What it proves | Must-have |
 |---|---|---|---|---|
-| 1 | Changes | `changed-services.sh` | Lists the services changed since the last successful build. A change to one service releases only that service. | 4 |
+| 1 | Changes | `changed-services.sh` | Lists the services changed since the last successful build. A change to one service releases only that service. If DEV does not exist yet or `k3s/dev/**` changed, it lists all 7 and asks for a full DEV apply. | 4 |
 | 2 | Secret scan | `secret-scan.sh` | gitleaks checks the new commits on every build. Any finding stops the release. | 7 |
 | 3 | Build | `build.sh` | Builds `citycare-hcm-<svc>:<sha>`. This is the **only** build. | 4 |
 | 4 | Image scan | `image-scan.sh` | Trivy fails the build on a CRITICAL vulnerability that has a fix. HIGH findings are reported. | 4, 7 |
-| 5 | Deploy DEV | `deploy-dev.sh` | Copies the image into k3s, then runs `kubectl set image` and waits for the rollout. A failure is undone. | 1, 4 |
+| 5 | Deploy DEV | `deploy-dev.sh` | Normally: copies the image into k3s, then runs `kubectl set image` and waits for the rollout. Full apply (first build, rebuilt VM, `k3s/dev/**` changed): runs `k3s/dev/deploy.sh` with these images, which creates the namespace, secrets and databases. A failure is undone. | 1, 4 |
 | 6 | Smoke test DEV | `smoke-test.sh` | Checks `/health`, `/api/health`, login and `/api/doctors` through nginx. A failure puts the DEV images back. | 4 |
 | 7 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
 | 8 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
@@ -64,7 +64,7 @@ Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `
 
 ## First run
 
-1. DEV must exist once: `bash k3s/dev/deploy.sh` in the VM. The pipeline changes images. It does not create the environment.
+1. Nothing to do for DEV: the first build sees that `citycare-dev` does not exist, builds all 7 services and creates DEV itself.
 2. PROD must exist: Terraform `prod/` applied, and the SSM secrets present (`infra/scripts/prod-secrets.sh`).
 3. Run the job with **`BUILD_ALL=true`**. All 7 services are built, pushed and deployed to PROD at one SHA. After that, normal commits release only what changed.
 
@@ -87,7 +87,7 @@ Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `
 
 ## Known limitations
 
-- **DEV manifest changes are not applied by the pipeline.** `k3s/dev/deploy.sh` resets the images to `:latest`, so the pipeline only changes images. After editing `k3s/dev/*.yaml`, run `k3s/dev/deploy.sh` by hand. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
+- **A change to `k3s/dev/**` rebuilds all 7 services**, because the full DEV apply sets every image to this commit's tag. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
 - **No unit tests:** the testing gate is the smoke test (project decision).
 - **Releases run one at a time:** the approval step holds Jenkins' single executor until you answer, or for up to 8 hours.
 - **First release of a service:** there is no earlier image to roll back to.
