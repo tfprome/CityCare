@@ -70,17 +70,22 @@ spec:
           volumeMounts:
             - { name: data, mountPath: /data/db }
             - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+          # Cheap probes: without CPU credits the t3a node is throttled to ~0.4 vCPU, and exec probes
+          # that start a runtime (Erlang, Node.js) then time out and get healthy pods killed.
+          startupProbe:
+            tcpSocket: { port: mongo }
+            periodSeconds: 10
+            failureThreshold: 30
           readinessProbe:
             exec: { command: ["mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"] }
-            periodSeconds: 10
-            timeoutSeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 20
             failureThreshold: 6
           livenessProbe:
-            exec: { command: ["mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"] }
-            initialDelaySeconds: 60
+            tcpSocket: { port: mongo }
             periodSeconds: 20
-            timeoutSeconds: 10
-            failureThreshold: 3
+            timeoutSeconds: 5
+            failureThreshold: 6
           resources:
             requests: { cpu: 100m, memory: 256Mi }
             limits: { cpu: "1", memory: 768Mi }
