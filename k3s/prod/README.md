@@ -30,14 +30,13 @@ You need `aws` v2 with the [Session Manager plugin](https://docs.aws.amazon.com/
 ./k3s/prod/deploy.sh --tag <sha>       # first deploy: every service at that commit
 ```
 
-`deploy.sh` opens an SSM tunnel to the k3s API, fetches the kubeconfig once, applies everything, waits for every rollout and prints the URL.
+`deploy.sh` opens an SSM tunnel to the k3s API, downloads the kubeconfig, applies everything, waits for every rollout and prints the URL.
 
 | Command | What it does |
 |---|---|
 | `./deploy.sh --tag <sha>` | Deploys every service at that commit SHA, by digest. |
 | `./deploy.sh --tag <sha> --only <a,b>` | Changes only those services' images (comma list, e.g. `auth-service,frontend`). The others keep theirs (must-have 4: one service on its own). |
 | `./deploy.sh` | Re-applies the manifests and secrets, and keeps the images that are running. A re-run never undoes a release. |
-| `./deploy.sh --refresh-kubeconfig` | Fetches the kubeconfig again. Run it after a rebuild of the node (`terraform destroy` and `apply` in `prod/`). |
 | `./destroy.sh` | Deletes the namespace. **The data is kept** (see [Data](#data)). |
 
 ## Where the instance and ARNs come from
@@ -71,7 +70,7 @@ kubectl -n citycare-prod get pods
 
 `deploy.sh` opens and closes its own tunnel when none is open. It writes the kubeconfig to `~/.kube/citycare-prod.yaml` with mode 0600. Its context is named `citycare-prod`, so it can't be mixed up with DEV.
 
-The kubeconfig is the k3s admin credential. It is read from the node once with SSM Run Command, so it also stays in the SSM command history of this instance. Only your IAM user can read that history.
+The kubeconfig is the k3s admin credential. The trainee IAM user may not use SSM Run Command, so the node uploads it itself on every boot (`citycare-kubeconfig-publish.service`, user_data step 5) to `s3://trainee-<id>-citycare-s3-backup1/k3s/kubeconfig.yaml`. That bucket is private and encrypted. `deploy.sh` and Jenkins download it on every run, so a rebuilt node is picked up automatically. Override the location with `KUBECONFIG_S3_URI`.
 
 ## Files
 
@@ -167,7 +166,8 @@ kubectl -n citycare-prod get hpa                  # targets show CPU %, not <unk
 | Symptom | Likely cause and fix |
 |---|---|
 | `the SSM tunnel did not open` | The SSM agent is not online yet (wait 2 minutes after a start), or the session-manager-plugin is missing. Check `aws ssm describe-instance-information`. |
-| `kubectl cannot reach PROD` after a rebuild | The new node has a new k3s CA. Run `./deploy.sh --refresh-kubeconfig`. |
+| `kubectl cannot reach PROD` after a rebuild | The new node has not uploaded its new kubeconfig yet. Wait ~3 minutes and run again. On the node: `systemctl status citycare-kubeconfig-publish`. |
+| `could not download …/k3s/kubeconfig.yaml` | Same cause: the node has not uploaded it yet. The object also expires with the backups if the node stays stopped longer than the backup retention; starting the node uploads it again. |
 | `ErrImagePull` / `ImagePullBackOff` | The digest is not in ECR, or the credential provider failed. On the node: `sudo k3s crictl pull <image>`. Then check `/var/log/citycare-user-data.log`. |
 | A database pod is `Pending` | Its PV did not bind. Run `kubectl get pv`. A `Released` volume is fixed by running `./deploy.sh` again. A missing directory means the data volume is not mounted: `lsblk` on the node. |
 | A service is `0/1` and its logs say "authentication failed" | The SSM password no longer matches the one in the database on the volume. Never regenerate SSM parameters while the data volume exists. Put the old value back, or reset it in the database. |
