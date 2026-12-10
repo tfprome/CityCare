@@ -42,25 +42,29 @@ spec:
             - secretRef: { name: rabbitmq }
           env:
             - { name: TZ, value: Asia/Dhaka }
+            # Idle Erlang schedulers busy-wait; in a container that burns CPU (and t3a credits) for nothing.
+            - { name: RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS, value: "+sbwt none +sbwtdcpu none +sbwtdio none" }
           ports:
             - { name: amqp, containerPort: 5672 }
             - { name: management, containerPort: 15672 }
           volumeMounts:
             - { name: data, mountPath: /var/lib/rabbitmq }
+          # Cheap probes: without CPU credits the t3a node is throttled to ~0.4 vCPU, and exec probes
+          # that start a runtime (Erlang, Node.js) then time out and get healthy pods killed.
           readinessProbe:
-            exec: { command: ["rabbitmq-diagnostics", "-q", "ping"] }
+            tcpSocket: { port: amqp }
             periodSeconds: 15
-            timeoutSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 6
           livenessProbe:
-            exec: { command: ["rabbitmq-diagnostics", "-q", "status"] }
+            tcpSocket: { port: amqp }
             initialDelaySeconds: 60
             periodSeconds: 30
-            timeoutSeconds: 15
-            failureThreshold: 3
+            timeoutSeconds: 5
+            failureThreshold: 5
           resources:
             requests: { cpu: 100m, memory: 256Mi }
-            limits: { cpu: "1", memory: 512Mi }
+            limits: { cpu: 500m, memory: 512Mi }
   volumeClaimTemplates:
     - metadata:
         name: data
