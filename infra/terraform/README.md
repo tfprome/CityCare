@@ -80,7 +80,7 @@ cd infra/terraform/prod       && terraform init && terraform apply
 # then: k3s/prod/deploy.sh over the SSM tunnel (output kubectl_tunnel)
 ```
 
-**Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only. Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it.
+**Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only. Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it. On every boot the node uploads its k3s kubeconfig to `s3://<backup bucket>/k3s/kubeconfig.yaml` (node role: `s3:PutObject` on that one key). That is how `k3s/prod/deploy.sh` and Jenkins reach the cluster without SSM Run Command, which trainees may not use.
 
 **Handover (destroy everything):**
 1. `terraform destroy` in `prod/`.

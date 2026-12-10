@@ -69,6 +69,14 @@ data "aws_iam_policy_document" "node" {
     actions   = ["sts:AssumeRole"]
     resources = [aws_iam_role.backup.arn, aws_iam_role.export.arn, aws_iam_role.alert.arn]
   }
+
+  # On every boot the node uploads its k3s kubeconfig here; deploy.sh and Jenkins download it.
+  # (The trainee user may not use SSM Run Command, and the boundary gives roles no ssm:PutParameter.)
+  statement {
+    sid       = "PublishKubeconfig"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.persistent.backup_bucket_arn}/${local.kubeconfig_key}"]
+  }
 }
 
 resource "aws_iam_role_policy" "node" {

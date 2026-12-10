@@ -55,6 +55,8 @@ resource "aws_instance" "app" {
     k3s_channel                     = var.k3s_channel
     k3s_version                     = var.k3s_version
     ecr_credential_provider_version = var.ecr_credential_provider_version
+    region                          = var.region
+    kubeconfig_s3_uri               = "s3://${local.persistent.backup_bucket}/${local.kubeconfig_key}"
   })
   # user_data runs only at first boot, so a change to it means a new instance (the rebuild drill).
   user_data_replace_on_change = true

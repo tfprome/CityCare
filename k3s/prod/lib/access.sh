@@ -4,7 +4,7 @@
 #
 #   prod_resolve              sets ACCOUNT_ID, REGISTRY, INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN
 #   prod_open_tunnel          SSM port-forward of the k3s API to 127.0.0.1:$PROD_K8S_PORT (reuses an open one)
-#   prod_kubeconfig [--refresh]  fetches $PROD_KUBECONFIG once, exports KUBECONFIG and checks kubectl
+#   prod_kubeconfig           downloads $PROD_KUBECONFIG from S3, exports KUBECONFIG and checks kubectl
 #   prod_close_tunnel         closes the tunnel, only if prod_open_tunnel opened it
 #
 # Where the values come from, in this order:
@@ -14,7 +14,8 @@
 #      The AWS guardrails enforce that rule, so it always names the real resources.
 #
 # Env overrides: TRAINEE_ID (30256), AWS_REGION (us-east-1), PROD_K8S_PORT (16443),
-#   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod).
+#   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod),
+#   KUBECONFIG_S3_URI (s3://trainee-<id>-citycare-s3-backup1/k3s/kubeconfig.yaml, uploaded by the node).
 
 PROD_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TRAINEE_ID=${TRAINEE_ID:-30256}
@@ -23,6 +24,7 @@ PREFIX="trainee-${TRAINEE_ID}-citycare"
 PROD_K8S_PORT=${PROD_K8S_PORT:-16443}
 PROD_KUBECONFIG=${PROD_KUBECONFIG:-$HOME/.kube/citycare-prod.yaml}
 TF_DIR=${TF_DIR:-$PROD_LIB_DIR/../../../infra/terraform/prod}
+KUBECONFIG_S3_URI=${KUBECONFIG_S3_URI:-s3://${PREFIX}-s3-backup1/k3s/kubeconfig.yaml}
 PROD_TUNNEL_PID=""
 
 _prod_die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -95,34 +97,25 @@ prod_close_tunnel() {
   PROD_TUNNEL_PID=""
 }
 
-# The kubeconfig is fetched once with SSM Run Command (as root on the node) and kept at
-# $PROD_KUBECONFIG, mode 0600. It is the k3s admin credential: never commit or share it.
+# The node uploads its kubeconfig to $KUBECONFIG_S3_URI on every boot (user_data step 5): the trainee
+# user may not use SSM Run Command. It is downloaded on every run, so a rebuilt node (new k3s CA) is
+# picked up without a flag, and kept at $PROD_KUBECONFIG, mode 0600. It is the k3s admin credential:
+# never commit or share it. --refresh is still accepted and changes nothing.
 prod_kubeconfig() {
-  if [[ ${1:-} == --refresh || ! -s $PROD_KUBECONFIG ]]; then
-    echo "fetching the kubeconfig from the node"
-    local cmd_id status=Pending tmp
-    cmd_id=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript \
-      --comment "citycare: read k3s kubeconfig" \
-      --parameters 'commands=["cat /etc/rancher/k3s/k3s.yaml"]' --query Command.CommandId --output text)
-    for _ in $(seq 1 30); do
-      sleep 2
-      status=$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
-        --query Status --output text 2>/dev/null || echo Pending)
-      [[ $status == Pending || $status == InProgress || $status == Delayed ]] || break
-    done
-    [[ $status == Success ]] \
-      || _prod_die "could not read /etc/rancher/k3s/k3s.yaml on the node (status: $status). Is k3s installed? See infra/terraform/README.md"
-    mkdir -p "$(dirname "$PROD_KUBECONFIG")"
-    tmp=$(umask 077; mktemp "$PROD_KUBECONFIG.XXXX")
-    aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
-      --query StandardOutputContent --output text \
-      | sed -E -e "s#server: https://127.0.0.1:6443#server: https://127.0.0.1:$PROD_K8S_PORT#" \
-               -e 's/(name|cluster|user|current-context): default$/\1: citycare-prod/' > "$tmp"
-    grep -q "127.0.0.1:$PROD_K8S_PORT" "$tmp" || { rm -f "$tmp"; _prod_die "the kubeconfig from the node looks wrong"; }
-    mv "$tmp" "$PROD_KUBECONFIG"
+  echo "fetching the kubeconfig from $KUBECONFIG_S3_URI"
+  local tmp
+  mkdir -p "$(dirname "$PROD_KUBECONFIG")"
+  tmp=$(umask 077; mktemp "$PROD_KUBECONFIG.XXXX")
+  if ! aws s3 cp --only-show-errors "$KUBECONFIG_S3_URI" - > "$tmp"; then
+    rm -f "$tmp"
+    _prod_die "could not download $KUBECONFIG_S3_URI. The node uploads it at boot: wait ~3 minutes after a start or rebuild, else on the node: systemctl status citycare-kubeconfig-publish"
   fi
+  sed -i -E -e "s#server: https://127.0.0.1:6443#server: https://127.0.0.1:$PROD_K8S_PORT#" \
+            -e 's/(name|cluster|user|current-context): default$/\1: citycare-prod/' "$tmp"
+  grep -q "127.0.0.1:$PROD_K8S_PORT" "$tmp" || { rm -f "$tmp"; _prod_die "the kubeconfig from $KUBECONFIG_S3_URI looks wrong"; }
+  mv "$tmp" "$PROD_KUBECONFIG"
   export KUBECONFIG=$PROD_KUBECONFIG
   kubectl get nodes >/dev/null 2>&1 \
-    || _prod_die "kubectl cannot reach PROD. If the node was rebuilt, run again with --refresh-kubeconfig"
+    || _prod_die "kubectl cannot reach PROD through the tunnel. If the node was just rebuilt, wait until it has uploaded its new kubeconfig (~3 minutes) and run again"
   echo "node(s): $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}')"
 }

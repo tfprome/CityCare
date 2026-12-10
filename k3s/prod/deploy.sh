@@ -4,7 +4,7 @@
 #   ./deploy.sh --tag <sha>                 deploy every service at that commit SHA (ECR tag)
 #   ./deploy.sh --tag <sha> --only <a,b>    change only those services' images; the others keep theirs
 #   ./deploy.sh                             re-apply everything and keep the images that are running
-#   ./deploy.sh --refresh-kubeconfig        fetch the k3s kubeconfig again (after a rebuild of the node)
+#   ./deploy.sh --refresh-kubeconfig        accepted for old notes; the kubeconfig is now downloaded on every run
 #
 # How it reaches the cluster: no port is open on the server. The k3s API is forwarded through
 # SSM Session Manager to 127.0.0.1:$PROD_K8S_PORT (16443, so it never clashes with a local k3s on 6443).
@@ -34,14 +34,13 @@ APPS=(auth-service patient-service appointment-service billing-service notificat
 STATEFULSETS=(mongo mysql rabbitmq)
 TAG=""
 ONLY=""
-REFRESH_KUBECONFIG=false
 
 usage() { sed -n '2,24p' "$0"; }
 while (($#)); do
   case "$1" in
     --tag) TAG=${2:-}; shift 2 ;;
     --only) ONLY=${2:-}; shift 2 ;;
-    --refresh-kubeconfig) REFRESH_KUBECONFIG=true; shift ;;
+    --refresh-kubeconfig) shift ;;  # no-op: prod_kubeconfig always downloads it
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
@@ -73,7 +72,7 @@ prod_resolve
 step "Cluster access through SSM (127.0.0.1:$PROD_K8S_PORT)"
 trap prod_close_tunnel EXIT
 prod_open_tunnel
-if $REFRESH_KUBECONFIG; then prod_kubeconfig --refresh; else prod_kubeconfig; fi
+prod_kubeconfig
 
 # ---------------------------------------------------------------- 3. images
 step "Images (ECR, by digest)"

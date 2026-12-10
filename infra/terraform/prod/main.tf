@@ -32,6 +32,9 @@ locals {
   boundary   = "arn:aws:iam::${local.account_id}:policy/BJIT-ACADEMY-YSD6-DEVOPS-CLOUD-TRAINEES-BOUNDARY"
   persistent = data.terraform_remote_state.persistent.outputs
 
+  # Where the node publishes its k3s kubeconfig (backup bucket, see user_data and k3s/prod/lib/access.sh).
+  kubeconfig_key = "k3s/kubeconfig.yaml"
+
   # The five required tags, for the few places default_tags does not reach (root volume).
   tags = {
     Owner       = "trainee-${var.trainee_id}"

@@ -4,6 +4,7 @@
 #   2. data volume           wait for it, format only if blank, mount at /var/lib/citycare-data
 #   3. ecr-credential-provider  the kubelet pulls from ECR with the node role (no pull secret)
 #   4. k3s                   single node, starts only after the data volume is mounted
+#   5. kubeconfig hand-off   uploaded to the backup bucket on every boot, for deploy.sh and Jenkins
 # The app itself is deployed later by k3s/prod/deploy.sh over SSM, not here.
 # Log: /var/log/citycare-user-data.log (also in: aws ec2 get-console-output --instance-id <id> --latest)
 # Safe to re-run if a step failed (every step is guarded): sudo bash /var/lib/cloud/instance/scripts/part-001
@@ -105,5 +106,50 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 k3s kubectl get nodes -o wide
+
+# ---------------------------------------------------------------- 5. kubeconfig hand-off
+# deploy.sh and Jenkins need the k3s admin kubeconfig. The trainee user may not use SSM Run Command,
+# so the node uploads it (SSE, private bucket) on every boot, also after k3s renewed its certificates.
+if ! command -v aws >/dev/null; then
+  echo "==> AWS CLI"
+  snap install aws-cli --classic
+fi
+
+cat > /usr/local/bin/citycare-publish-kubeconfig <<'SCRIPT'
+#!/bin/bash
+# Uploads /etc/rancher/k3s/k3s.yaml for k3s/prod/lib/access.sh. Run by citycare-kubeconfig-publish.service.
+set -euo pipefail
+export PATH=$PATH:/snap/bin
+SRC=/etc/rancher/k3s/k3s.yaml
+for _ in $(seq 1 60); do
+  [ -s "$SRC" ] && break
+  sleep 5
+done
+[ -s "$SRC" ] || { echo "ERROR: $SRC is missing" >&2; exit 1; }
+aws s3 cp --only-show-errors --region "${region}" "$SRC" "${kubeconfig_s3_uri}"
+echo "kubeconfig published to ${kubeconfig_s3_uri}"
+SCRIPT
+chmod 700 /usr/local/bin/citycare-publish-kubeconfig
+
+cat > /etc/systemd/system/citycare-kubeconfig-publish.service <<'UNIT'
+[Unit]
+Description=Publish the k3s kubeconfig for CityCare deploys
+After=k3s.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/citycare-publish-kubeconfig
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+echo "==> publishing the kubeconfig"
+systemctl daemon-reload
+systemctl enable --now citycare-kubeconfig-publish.service
 
 echo "==> $(date -Is) user_data done"
