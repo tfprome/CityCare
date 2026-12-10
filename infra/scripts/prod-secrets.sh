@@ -10,8 +10,9 @@
 # volume (infra/terraform/persistent) keeps the databases that use them. These parameters live
 # as long as the data volume: created before the first PROD apply, deleted at handover only.
 #
-# Values are generated with openssl and sent to AWS through stdin: never printed, never on a
-# command line, never written to disk. Only the root secrets are stored; deploy.sh derives the
+# Values are generated with openssl and handed to the AWS CLI in a 0600 temp file in /dev/shm
+# (RAM), emptied after each call and removed on exit: never printed, never on a command line,
+# never written to disk. (AWS CLI 2.38 can't read --cli-input-json from a pipe, file:///dev/stdin.) Only the root secrets are stored; deploy.sh derives the
 # per-service connection strings from them, as k3s/dev/deploy.sh does in DEV.
 #
 # Rotating a DB password: change it in the database first, then overwrite the parameter by hand,
@@ -73,6 +74,11 @@ case "${1:-}" in
   *) die "unknown option: $1 (see --help)" ;;
 esac
 
+SECRETS_TMPDIR=/dev/shm
+[ -d "$SECRETS_TMPDIR" ] || SECRETS_TMPDIR=${TMPDIR:-/tmp}
+tmp=$(umask 077; mktemp "$SECRETS_TMPDIR/citycare-param.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+
 for entry in "${SECRETS[@]}"; do
   name=${entry%%:*}
   bytes=${entry##*:}
@@ -83,7 +89,7 @@ for entry in "${SECRETS[@]}"; do
     continue
   fi
 
-  # The JSON goes through stdin, so the value is never on a command line (ps, shell history).
+  # The JSON goes through the temp file, so the value is never on a command line (ps, shell history).
   printf '{"Name":"%s","Type":"SecureString","Value":"%s","Tier":"Standard","Tags":[%s]}' \
     "$param" "$(openssl rand -hex "$bytes")" \
     "$(printf '{"Key":"%s","Value":"%s"},' \
@@ -91,7 +97,8 @@ for entry in "${SECRETS[@]}"; do
         Owner "trainee-$TRAINEE_ID" \
         Project citycare \
         Environment prod \
-        CostCenter bjit-academy-ysd6-devops-cloud-final-project | sed 's/,$//')" \
-    | aws ssm put-parameter --cli-input-json file:///dev/stdin >/dev/null
+        CostCenter bjit-academy-ysd6-devops-cloud-final-project | sed 's/,$//')" > "$tmp"
+  aws ssm put-parameter --cli-input-json "file://$tmp" >/dev/null
+  : > "$tmp"
   echo "create  $param"
 done
