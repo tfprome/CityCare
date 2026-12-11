@@ -41,7 +41,7 @@ export default function Login() {
           </div>
         </div>
         <h1>Care, scheduled.</h1>
-        <p>Book appointments, view your records and settle bills in one place. Staff can manage schedules, patients and billing.</p>
+        <p>Book appointments, view your records and settle bills in one place. Staff can manage schedules, patients and billings.</p>
       </div>
       <form className="auth-card" onSubmit={submit}>
         <h2>Sign in</h2>
