@@ -43,11 +43,22 @@ KUBECONFIG=~/.kube/citycare-prod.yaml kubectl -n citycare-prod get deploy <svc> 
 
 They live only in the Jenkins credential store, never in git, the Jenkinsfile or a log.
 
-| ID | Type | What | Used in |
-|---|---|---|---|
-| `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s. Already created by JCasC. | stages 5–6 |
-| `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local`. Created by JCasC when `CITYCARE_SMOKE_PASSWORD` is set at `vagrant up`. | stages 6, 9 |
-| `aws-citycare` | username/password | **Your own** IAM access key ID (username) and secret access key (password) | stages 8–9 |
+**Do not add them in the Jenkins UI.** JCasC re-applies its configuration on every Jenkins start (each `vagrant up`) and replaces the credential store, so a credential added by hand is gone after the next restart. All of them come from `vagrant/.env`, which the `Vagrantfile` reads; to set or rotate one:
+
+```powershell
+Copy-Item vagrant/.env.example vagrant/.env   # first time only; git ignores vagrant/.env
+notepad vagrant/.env                          # fill in the values
+vagrant provision --provision-with jenkins    # or `vagrant up` for a new VM
+```
+
+A value given once is kept in the VM (`/var/lib/jenkins/casc-secrets`), so later `vagrant up` runs keep it. A variable set in the shell (`$env:NAME`) overrides the file. The project folder is synced into the VM at `/vagrant`, so `vagrant/.env` can be read from inside the DEV VM, the same as the root `.env`.
+
+| ID | Type | What | Variables in `vagrant/.env` | Used in |
+|---|---|---|---|---|
+| `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s | none (always created) | stages 5–6 |
+| `github` | username/password | Read access to the repo | `GITHUB_USER`, `GITHUB_TOKEN` | job checkout |
+| `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local` | `CITYCARE_SMOKE_PASSWORD` (`CITYCARE_SMOKE_USER` optional) | stages 6, 9 |
+| `aws-citycare` | username/password | **Your own** IAM access key ID (username) and secret access key (password) | `CITYCARE_AWS_ACCESS_KEY_ID`, `CITYCARE_AWS_SECRET_ACCESS_KEY` | stages 8–9 |
 
 PROD runs the same demo users as DEV (`seed.js`), so one smoke login serves both.
 
@@ -56,7 +67,7 @@ PROD runs the same demo users as DEV (`seed.js`), so one smoke login serves both
 Vagrant provisioning for these is not done yet. Until it is, stages 1–7 work, and stage 8 stops with a message naming what's missing.
 
 - **AWS CLI v2** and the **Session Manager plugin** (`session-manager-plugin`).
-- The Jenkins credential **`aws-citycare`**, as above.
+- The Jenkins credential **`aws-citycare`**: set its env vars and provision, as above.
 - The job itself. The plan is to create it as code with `job-dsl` in JCasC. Until then, create it by hand:
   *New Item* → name `citycare`, type **Pipeline** → *Pipeline script from SCM* → Git `https://github.com/tfprome/CityCare.git`, credentials `github`, branch `*/main`, script path `ci/Jenkinsfile`. Polling (`H/2 * * * *`) comes from the Jenkinsfile after the first run.
 

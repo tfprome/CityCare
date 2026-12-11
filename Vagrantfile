@@ -4,17 +4,35 @@
 #   vagrant provision   run the setup again (safe to repeat)
 #   vagrant destroy -f  delete the VM; `vagrant up` rebuilds it from this file
 #
-# Secrets are read from your shell when you run `vagrant up` and never stored in Git.
-# PowerShell example:
-#   $env:JENKINS_ADMIN_PASSWORD = '...'   # optional: generated if empty (see the message after `up`)
-#   vagrant up
-# Optional, stored as Jenkins credentials for the pipeline later (skipped when empty):
-#   $env:GITHUB_USER / $env:GITHUB_TOKEN    read access to the private repo  -> credential "github"
-#   $env:CITYCARE_SMOKE_PASSWORD            DEV smoke-test login             -> credential "citycare-dev-smoke-user"
+# Settings and secrets come from vagrant/.env (copy vagrant/.env.example and fill it in; git ignores
+# it). Every variable there is described in the example. A variable set in your shell ($env:NAME)
+# overrides the file. Secrets become Jenkins credentials (skipped when empty):
+#   GITHUB_USER / GITHUB_TOKEN                                    -> credential "github"
+#   CITYCARE_SMOKE_USER / CITYCARE_SMOKE_PASSWORD                 -> credential "citycare-dev-smoke-user"
+#   CITYCARE_AWS_ACCESS_KEY_ID / CITYCARE_AWS_SECRET_ACCESS_KEY   -> credential "aws-citycare"
+# Jenkins re-applies its configuration on every start (each `vagrant up`), and that removes any
+# credential added in the UI. To add or change one on a running VM, edit vagrant/.env, then:
+#   vagrant provision --provision-with jenkins
+# A value given once is kept in the VM, so later `vagrant up` runs keep it.
 # Jenkins is installed with no job, so nothing builds after `vagrant up`.
 #
 # Sizing: 8 GB / 4 CPUs (Jenkins + Docker builds + k3s with 3 data stores and 7 services).
-# Override with $env:CITYCARE_VM_MEMORY (MB) and $env:CITYCARE_VM_CPUS.
+# Override with CITYCARE_VM_MEMORY (MB) and CITYCARE_VM_CPUS.
+
+# Load vagrant/.env (KEY=VALUE lines, # comments, optional quotes). Vagrant has no .env support of
+# its own. "bom|utf-8" and strip cope with files saved by Notepad (BOM, CRLF).
+env_file = File.join(__dir__, "vagrant", ".env")
+if File.exist?(env_file)
+  File.foreach(env_file, encoding: "bom|utf-8") do |line|
+    line = line.strip
+    next if line.empty? || line.start_with?("#")
+    key, value = line.split("=", 2)
+    key = key.to_s.strip
+    next unless value && key =~ /\A[A-Z_][A-Z0-9_]*\z/
+    value = value.strip.sub(/\A(['"])(.*)\1\z/, '\2')
+    ENV[key] = value if ENV[key].to_s.empty?   # a variable set in the shell wins
+  end
+end
 
 VM_IP = "192.168.56.50"
 
@@ -50,6 +68,8 @@ Vagrant.configure("2") do |config|
     "GITHUB_TOKEN"            => ENV["GITHUB_TOKEN"].to_s,
     "CITYCARE_SMOKE_USER"     => ENV["CITYCARE_SMOKE_USER"] || "admin@hcm.local",
     "CITYCARE_SMOKE_PASSWORD" => ENV["CITYCARE_SMOKE_PASSWORD"].to_s,
+    "CITYCARE_AWS_ACCESS_KEY_ID"     => ENV["CITYCARE_AWS_ACCESS_KEY_ID"].to_s,
+    "CITYCARE_AWS_SECRET_ACCESS_KEY" => ENV["CITYCARE_AWS_SECRET_ACCESS_KEY"].to_s,
   }
 
   config.vm.post_up_message = <<~MSG

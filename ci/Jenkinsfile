@@ -8,8 +8,9 @@
 // Job: one plain Pipeline job on main, "Pipeline script from SCM", script path ci/Jenkinsfile,
 // polling GitHub (the VM accepts no webhooks). Setup: ci/README.md.
 //
-// Credentials (Jenkins credential store only, never in git):
-//   k3s-dev-kubeconfig       file              kubeconfig of DEV k3s (JCasC, vagrant/provision/50-jenkins.sh)
+// Credentials (Jenkins credential store only, never in git). All are created by JCasC in
+// vagrant/provision/50-jenkins.sh from env vars; ones added in the UI are lost on the next restart.
+//   k3s-dev-kubeconfig       file              kubeconfig of DEV k3s
 //   citycare-dev-smoke-user  username/password login used by the smoke tests (DEV and PROD)
 //   aws-citycare             username/password your own IAM access key ID / secret access key
 //                                              (ECR push and PROD deploy only)
