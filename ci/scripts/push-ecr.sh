@@ -12,40 +12,27 @@
 source "$(dirname "$0")/lib.sh"
 need aws docker
 
-TRAINEE_ID=${TRAINEE_ID:-30256}
-export AWS_REGION=${AWS_REGION:-us-east-1}
-PREFIX="trainee-${TRAINEE_ID}-citycare"
-
 load_services "$@"; list=("${LIST[@]}")
 ((${#list[@]})) || { echo "nothing to push"; exit 0; }
 
-ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text) \
-  || die "no AWS credentials (Jenkins credential aws-citycare)"
-REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
-
-step "ECR login ($REGISTRY)"
-aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
-echo "logged in"
-
-digest_of() {
-  aws ecr describe-images --repository-name "$1" --image-ids "imageTag=$SHA" \
-    --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true
-}
+step "ECR login"
+ecr_login || die "no AWS credentials (Jenkins credential aws-citycare)"
+echo "logged in to $REGISTRY"
 
 : > "$REPORTS/ecr-digests.txt"
 for svc in "${list[@]}"; do
-  repo="${PREFIX}-ecr-${svc}"
+  repo=$(ecr_repo_of "$svc")
   local_img=$(image_of "$svc")
   remote="${REGISTRY}/${repo}:${SHA}"
   step "$svc -> $remote"
-  digest=$(digest_of "$repo")
+  digest=$(ecr_digest_of "$svc")
   if [[ $digest == sha256:* ]]; then
     echo "already in ECR: $digest (immutable tag, not pushed again)"
   else
     docker image inspect "$local_img" >/dev/null 2>&1 || die "image $local_img is not in Docker (run ci/scripts/build.sh)"
     docker tag "$local_img" "$remote"
     docker push --quiet "$remote"
-    digest=$(digest_of "$repo")
+    digest=$(ecr_digest_of "$svc")
     [[ $digest == sha256:* ]] || die "pushed $remote but ECR shows no digest for it"
     docker rmi "$remote" >/dev/null   # the local name stays as citycare-hcm-<svc>:<sha>
   fi

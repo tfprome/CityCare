@@ -80,7 +80,7 @@ cd infra/terraform/prod       && terraform init && terraform apply
 # then: k3s/prod/deploy.sh over the SSM tunnel (output kubectl_tunnel)
 ```
 
-**Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only. Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it. On every boot the node uploads its k3s kubeconfig to `s3://<backup bucket>/k3s/kubeconfig.yaml` (node role: `s3:PutObject` on that one key). That is how `k3s/prod/deploy.sh` and Jenkins reach the cluster without SSM Run Command, which trainees may not use.
+**Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only (`make destroy-prod`, `make up-prod`). Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it. On every boot the node uploads its k3s kubeconfig to `s3://<backup bucket>/k3s/kubeconfig.yaml` (node role: `s3:PutObject` on that one key). That is how `k3s/prod/deploy.sh` and Jenkins reach the cluster without SSM Run Command, which trainees may not use.
 
 **Handover (destroy everything):**
 1. `terraform destroy` in `prod/`.
@@ -97,7 +97,17 @@ cd infra/terraform/prod       && terraform init && terraform apply
 - **Node or k3s missing?** Read the first-boot log without logging in: `aws ec2 get-console-output --instance-id <id> --latest`. After fixing the cause, either re-run it on the node with `sudo bash /var/lib/cloud/instance/scripts/part-001` (every step is guarded), or change the code and `terraform apply` (a `user_data` change replaces the instance).
 - Stop and start the instance: the mount comes back and k3s starts after it.
 - Pull an ECR image on the node (`sudo k3s crictl pull <repo>:<tag>`) to prove the credential provider works.
-- Rebuild drill: after `prod` destroy and apply, `terraform -chdir=persistent output data_volume_id` is the volume attached to the new instance, and the row counts are unchanged.
+- Rebuild drill: after `prod` destroy and apply, `terraform -chdir=persistent output data_volume_id` is the volume attached to the new instance, and the row counts are unchanged. The drill below checks all of this and records it.
+
+## Rebuild drill, timed (BR-02.3)
+
+It proves 3 things: the server is replaced from code, the app comes back with the **same images**, and the **data survives**. `infra/scripts/prod-rebuild-drill.sh` records the evidence in `reports/rebuild-drill/<run id>/`. Run it on a weekday before 19:00 Asia/Dhaka (the schedule stops the server then), and when `main` is at the commit PROD runs (`before` checks this).
+
+1. In the PROD UI, log in as a patient and **book a test appointment**.
+2. `make drill-before`: records the instance, data volume, the ECR digest of each service and the test appointment (IDs, date, time and status only). It asks you to confirm the appointment.
+3. `make drill-rebuild`: writes **START**, runs `terraform destroy` and `terraform apply` in `prod/` (answer `yes` to each), then waits for the new node (SSM agent online, new kubeconfig in S3, node Ready).
+4. Jenkins: job `citycare` → *Build with Parameters* → **`BUILD_ALL=true`** → **Release to PROD**. The SHA is already in ECR, so nothing is pushed again and PROD gets the same digests. DEV gets them too, because `build.sh` pulls a SHA that is already in ECR instead of building it again.
+5. `make drill-after`: waits until all 7 services and 3 data stores are Ready, writes **END**, compares with step 2 and writes `summary.md`: PASS/FAIL per claim, the timestamps and the rebuild time. Paste it into Redmine.
 
 ## Notes
 - Ingress is limited to `allowed_ingress_cidrs` in `prod/terraform.tfvars` (the office IP while building). Set `["0.0.0.0/0"]` and apply before the checkpoint and the final demo. There is no public health probe (Lambda) for this reason. The in-cluster `health-alert` CronJob checks the app from inside. Known gap: k3s itself down on a healthy server isn't reported while the PC is off.
