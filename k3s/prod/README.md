@@ -22,7 +22,7 @@ Do these once, in order (details in `infra/terraform/README.md`):
 
 You need `aws` v2 with the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) and `kubectl`. `terraform` is optional (see [Where the instance and ARNs come from](#where-the-instance-and-arns-come-from)).
 
-**Normal releases go through Jenkins** (`ci/Jenkinsfile`, see `ci/README.md`), which calls this same `deploy.sh`. Run it by hand for the first deploy, after a rebuild, or to roll back to a chosen commit.
+**Normal releases go through Jenkins** (`ci/Jenkinsfile`, see `ci/README.md`), which calls this same `deploy.sh`. Run it by hand for the first deploy, after a rebuild, or to roll back to a chosen commit. For the timed rebuild drill, see `infra/terraform/README.md` ("Rebuild drill, timed"): after a rebuild, Jenkins with `BUILD_ALL=true` redeploys the same images.
 
 ## Quick start
 

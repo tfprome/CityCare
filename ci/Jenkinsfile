@@ -62,10 +62,21 @@ pipeline {
       }
     }
 
+    // A SHA already in ECR is pulled from there instead of built again (rebuilt DEV VM, BUILD_ALL after
+    // a PROD rebuild), so DEV and PROD run the same image. That needs the AWS key; without it, all build.
     stage('Build') {
       when { expression { env.CHANGED } }
       steps {
-        sh 'bash ci/scripts/build.sh'
+        script {
+          def aws = [usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]
+          boolean hasAws = true
+          try { withCredentials(aws) { } } catch (err) { hasAws = false }
+          if (hasAws) {
+            withCredentials(aws) { sh 'bash ci/scripts/build.sh' }
+          } else {
+            sh 'bash ci/scripts/build.sh'
+          }
+        }
       }
     }
 

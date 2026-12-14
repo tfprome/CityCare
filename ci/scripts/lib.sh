@@ -32,6 +32,26 @@ context_of() {
 
 image_of() { echo "${IMAGE_PREFIX}$1:$SHA"; }
 
+# ECR, the PROD registry. Tags are immutable there, so <repo>:<sha> always means one digest.
+TRAINEE_ID=${TRAINEE_ID:-30256}
+export AWS_REGION=${AWS_REGION:-us-east-1}
+ecr_repo_of() { echo "trainee-${TRAINEE_ID}-citycare-ecr-$1"; }
+
+# Digest of <service>:$SHA in ECR, or nothing when that tag is not there.
+ecr_digest_of() {
+  aws ecr describe-images --repository-name "$(ecr_repo_of "$1")" --image-ids "imageTag=$SHA" \
+    --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true
+}
+
+# Sets ACCOUNT_ID and REGISTRY and logs Docker in to ECR (the password goes through a pipe).
+# Returns 1, without a message, when aws or AWS credentials are missing.
+ecr_login() {
+  command -v aws >/dev/null || return 1
+  ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) || return 1
+  REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+  aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
+}
+
 DEV_NS=citycare-dev
 
 # Prints why DEV needs a full deploy (delete DEV, then k3s/dev/deploy.sh), or nothing when DEV is
