@@ -1,4 +1,4 @@
-// CityCare release pipeline: one commit on main → DEV → approval → PROD (must-have 4).
+// CityCare release pipeline: one commit on main → tests → DEV → approval → PROD (must-have 4).
 //
 // The stages only put the steps in order; every step is a script in ci/scripts/ that also runs by hand.
 // Only the services changed since the last successful build are built and released, so a change to
@@ -59,6 +59,29 @@ pipeline {
     stage('Secret scan') {
       steps {
         sh 'bash ci/scripts/secret-scan.sh'
+      }
+    }
+
+    // Lint + unit tests of each changed service, in its Dockerfile's test stage (ci/scripts/test.sh):
+    // ESLint + node:test for the Node services, ruff + pytest for notification-service. A failure
+    // stops the release before anything is built. The runtime image does not contain the tests.
+    stage('Lint & unit test') {
+      when { expression { env.CHANGED } }
+      steps {
+        sh 'bash ci/scripts/test.sh'
+      }
+      post {
+        always {
+          script {
+            // Test results on the build page. Needs the junit plugin (vagrant/provision/50-jenkins.sh);
+            // without it the XML is still archived under reports/test/.
+            try {
+              junit allowEmptyResults: true, testResults: 'reports/test/**/junit.xml'
+            } catch (NoSuchMethodError err) {
+              echo 'junit plugin not installed: see reports/test/ in the build artifacts'
+            }
+          }
+        }
       }
     }
 

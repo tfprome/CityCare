@@ -19,6 +19,7 @@ PLUGIN_LIST=(
   # base: configuration as code, pipelines, Git, credentials
   configuration-as-code workflow-aggregator git credentials-binding plain-credentials timestamper
   pipeline-stage-view              # Pipeline Stage View
+  junit                            # JUnit (unit test results on the build page)
   docker-plugin                    # Docker
   docker-workflow                  # Docker Pipeline
   generic-webhook-trigger          # Generic Webhook Trigger

@@ -2,10 +2,10 @@
 const { pool } = require('./db');
 const events = require('./lib/events');
 const { callService } = require('./lib/http');
+const { computeTotals, invoiceNumber: makeInvoiceNumber } = require('./totals');
 
 const TAX_RATE = Number(process.env.TAX_RATE ?? 0.05);
 const REGISTRATION_FEE = Number(process.env.SERVICE_CHARGE ?? 100);
-const round = (n) => Math.round(n * 100) / 100;
 
 async function onAppointmentCompleted(data) {
   // Direct call: fetch the authoritative appointment (fee, patient) instead of trusting the event blindly.
@@ -19,10 +19,8 @@ async function onAppointmentCompleted(data) {
     { description: `${appt.specialty} consultation - ${appt.doctorName}`, quantity: 1, unitPrice: Number(appt.fee) },
     { description: 'Clinic service charge', quantity: 1, unitPrice: REGISTRATION_FEE },
   ];
-  const subtotal = round(items.reduce((s, i) => s + i.quantity * i.unitPrice, 0));
-  const tax = round(subtotal * TAX_RATE);
-  const total = round(subtotal + tax);
-  const invoiceNumber = `INV-${new Date().getFullYear()}-${String(appt.appointmentId).padStart(6, '0')}`;
+  const { subtotal, tax, total } = computeTotals(items, TAX_RATE);
+  const invoiceNumber = makeInvoiceNumber(appt.appointmentId);
 
   const conn = await pool.getConnection();
   let invoiceId;

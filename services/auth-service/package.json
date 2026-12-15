@@ -6,15 +6,25 @@
   "private": true,
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.js",
-    "dev": "node --env-file-if-exists=.env --watch src/index.js"
+    "dev": "node --env-file-if-exists=.env --watch src/index.js",
+    "lint": "eslint .",
+    "pretest": "node -e \"require('fs').mkdirSync('reports',{recursive:true})\"",
+    "test": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/junit.xml \"test/**/*.test.js\""
   },
-  "engines": { "node": ">=22.9" },
+  "engines": {
+    "node": ">=22.9"
+  },
   "dependencies": {
-    "express": "^4.21.2",
-    "morgan": "^1.10.0",
-    "jsonwebtoken": "^9.0.2",
     "amqplib": "^0.10.5",
     "bcryptjs": "^2.4.3",
-    "mongoose": "^9.13.3"
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^9.13.3",
+    "morgan": "^1.10.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   }
 }
