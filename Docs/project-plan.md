@@ -139,13 +139,13 @@ Each row becomes an ADR (WBS 1.3.5) with the format: problem, options, decision,
 |---|---|---|---|
 | 1 | Checkout | Jenkins polls GitHub, because the DEV VM takes no inbound webhooks | — |
 | 2 | Detect changes | `changeset 'services/<svc>/**'`, so only changed services continue | — |
-| 3 | Lint and unit test | ESLint and `node:test`; ruff and pytest | any test fails |
+| 3 | Lint and unit test | ESLint and `node:test`; ruff and pytest, in each Dockerfile's `test` stage ([ARD-009](ard/ARD-009-testing-in-the-pipeline.md)) | any lint error or failing test |
 | 4 | Secret scan | gitleaks over the commit | any secret found |
 | 5 | Build image | `docker build`, tagged with the **commit SHA** | build fails |
 | 6 | Vulnerability scan | Trivy on the image | **HIGH or CRITICAL with a fix available** (the threshold is recorded in an ADR) |
 | 7 | Push | to ECR; the image digest is recorded | — |
 | 8 | Deploy DEV | `kubectl set image` to that digest; wait for the rollout | rollout fails |
-| 9 | Smoke test DEV | `/api/health`, log in, list doctors | any check fails |
+| 9 | Smoke test DEV | `/api/health`, log in, one read-only call per service, 401 without a valid token, 404 on `/api/internal/*` (same test after the PROD deploy) | any check fails |
 | 10 | **Approval** | Jenkins `input`: I approve or reject | rejected or timed out |
 | 11 | Deploy PROD | **same digest**, through the SSM tunnel (opened by instance ID, which stays the same across stop and start); rolling update with `maxUnavailable: 0` | rollout fails, then automatic `kubectl rollout undo` |
 | 12 | Smoke test PROD | same checks as stage 9 | failure triggers a rollback, then an alert |

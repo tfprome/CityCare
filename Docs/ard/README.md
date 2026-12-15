@@ -20,6 +20,7 @@ This folder holds one record for each service, covering **why the service exists
 | 006 | [Notification service](ARD-006-notification-service.md) | Inbox, email and reminders in Python + FastAPI + MongoDB | Accepted |
 | 007 | [Frontend](ARD-007-frontend.md) | React + Vite single-page app, built to static files and served by nginx | Accepted |
 | 008 | [Messaging (RabbitMQ)](ARD-008-messaging-rabbitmq.md) | One RabbitMQ topic exchange for background work between services | Accepted |
+| 009 | [Testing in the pipeline](ARD-009-testing-in-the-pipeline.md) | Lint + unit tests in each Dockerfile's test stage before the build; read-only API smoke test after every rollout | Accepted |
 
 ## 2. The system at a glance
 
