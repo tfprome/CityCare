@@ -1,0 +1,19 @@
+# Tool settings only: the service is not packaged (the Dockerfile copies app/ and runs uvicorn).
+
+[tool.ruff]
+target-version = "py312"   # the runtime image is python:3.12-alpine
+line-length = 130
+extend-exclude = [".venv", "reports"]
+
+[tool.ruff.lint]
+# pycodestyle errors, pyflakes, import order, likely bugs (bugbear), outdated syntax (pyupgrade)
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI's dependency injection is written as a function call in an argument default.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.Query"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]   # import app.* the way uvicorn does (app.main:app)
+addopts = "-ra"

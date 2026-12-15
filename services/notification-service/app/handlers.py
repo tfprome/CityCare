@@ -119,7 +119,10 @@ def on_appointment_no_show(d):
         email=d["patientEmail"],
         type_="appointment",
         title="Missed appointment",
-        message=f"We missed you at your appointment with {d['doctorName']} on {_when(d)}. Please book a new time if you still need care.",
+        message=(
+            f"We missed you at your appointment with {d['doctorName']} on {_when(d)}. "
+            "Please book a new time if you still need care."
+        ),
         meta={"appointmentId": d["appointmentId"]},
     )
 
@@ -131,7 +134,10 @@ def on_invoice_created(d):
         email=d["patientEmail"],
         type_="billing",
         title=f"Invoice {d['invoiceNumber']} issued",
-        message=f"An invoice of {_money(d['total'])} for your visit with {d['doctorName']} is ready. You can pay online from the Billing page.",
+        message=(
+            f"An invoice of {_money(d['total'])} for your visit with {d['doctorName']} is ready. "
+            "You can pay online from the Billing page."
+        ),
         meta={"invoiceId": d["invoiceId"]},
     )
 

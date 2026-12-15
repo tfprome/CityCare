@@ -14,8 +14,9 @@ def send(to: str, subject: str, body: str) -> None:
     msg["To"] = to
     msg["Subject"] = f"[{config.CLINIC_NAME}] {subject}"
     msg.set_content(f"{body}\n\n--\n{config.CLINIC_NAME}\nThis is an automated message, please do not reply.")
+    box = "font-family:Arial,sans-serif;max-width:560px;margin:auto;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden"
     msg.add_alternative(
-        f"""<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden">
+        f"""<div style="{box}">
   <div style="background:#0f766e;color:#fff;padding:16px 20px;font-size:18px;font-weight:bold">{config.CLINIC_NAME}</div>
   <div style="padding:20px;color:#111827;line-height:1.5">
     <h2 style="margin-top:0;font-size:18px">{subject}</h2>

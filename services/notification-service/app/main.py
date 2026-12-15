@@ -51,7 +51,7 @@ def current_user(authorization: str = Header(default="")) -> dict:
     try:
         payload = jwt.decode(authorization[7:], config.JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
-        raise HTTPException(401, "Invalid or expired token")
+        raise HTTPException(401, "Invalid or expired token") from None
     return {"id": payload["sub"], "role": payload.get("role")}
 
 
@@ -59,7 +59,7 @@ def _oid(value: str) -> ObjectId:
     try:
         return ObjectId(value)
     except (InvalidId, TypeError):
-        raise HTTPException(404, "Notification not found")
+        raise HTTPException(404, "Notification not found") from None
 
 
 @app.get("/live")
