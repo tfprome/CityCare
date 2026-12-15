@@ -127,7 +127,7 @@ pipeline {
           usernamePassword(credentialsId: 'citycare-dev-smoke-user', usernameVariable: 'SMOKE_USER', passwordVariable: 'SMOKE_PASSWORD')
         ]) {
           // A failed smoke test puts the earlier DEV images back before the build fails.
-          sh 'bash ci/scripts/smoke-test.sh http://127.0.0.1 || { bash ci/scripts/deploy-dev.sh --rollback; exit 1; }'
+          sh 'SMOKE_ENV=dev bash ci/scripts/smoke-test.sh http://127.0.0.1 || { bash ci/scripts/deploy-dev.sh --rollback; exit 1; }'
         }
       }
     }
