@@ -17,21 +17,22 @@ The Jenkinsfile only sets the order of the stages. Each step is a script in `ci/
 |---|---|---|---|---|
 | 1 | Changes | `changed-services.sh` | Lists the services changed since the last successful build. A change to one service releases only that service. It lists all 7 and asks for a full DEV deploy when DEV does not exist or is incomplete, when a `k3s/dev` manifest or script changed, or on the first build. | 4 |
 | 2 | Secret scan | `secret-scan.sh` | gitleaks checks the new commits on every build. Any finding stops the release. | 7 |
-| 3 | Build | `build.sh` | Builds `citycare-hcm-<svc>:<sha>`. This is the **only** build. | 4 |
-| 4 | Image scan | `image-scan.sh` | Trivy fails the build on a CRITICAL vulnerability that has a fix. HIGH findings are reported. | 4, 7 |
-| 5 | Deploy DEV | `deploy-dev.sh` | Normally: copies the image into k3s, then runs `kubectl set image` and waits for the rollout. Full deploy (see row 1): deletes DEV (`k3s/dev/destroy.sh -y`, DEV data included), then runs `k3s/dev/deploy.sh` with these images: new namespace, secrets, databases and apps. A failed image rollout is undone; a failed full deploy is retried by the next build. | 1, 4 |
-| 6 | Smoke test DEV | `smoke-test.sh` | Checks `/health`, `/api/health`, login and `/api/doctors` through nginx. A failure puts the DEV images back. | 4 |
-| 7 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
-| 8 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
-| 9 | Deploy PROD | `deploy-prod.sh` | Runs `k3s/prod/deploy.sh --tag <sha> --only <services>`, then the smoke test through the SSM tunnel. A failure puts the earlier images back. | 4 |
+| 3 | Lint & unit test | `test.sh` | Lints and unit-tests each changed service in its Dockerfile's `test` stage: ESLint + `node:test` (Node services), ruff + pytest (notification-service). Any failure stops the release before the build. The runtime image holds no tests or dev dependencies. The frontend is covered by the smoke test only. | 4 |
+| 4 | Build | `build.sh` | Builds `citycare-hcm-<svc>:<sha>`. This is the **only** build. | 4 |
+| 5 | Image scan | `image-scan.sh` | Trivy fails the build on a CRITICAL vulnerability that has a fix. HIGH findings are reported. | 4, 7 |
+| 6 | Deploy DEV | `deploy-dev.sh` | Normally: copies the image into k3s, then runs `kubectl set image` and waits for the rollout. Full deploy (see row 1): deletes DEV (`k3s/dev/destroy.sh -y`, DEV data included), then runs `k3s/dev/deploy.sh` with these images: new namespace, secrets, databases and apps. A failed image rollout is undone; a failed full deploy is retried by the next build. | 1, 4 |
+| 7 | Smoke test DEV | `smoke-test.sh` | Read-only API checks through nginx and the gateway: `/health`, `/api/health`, login, then one call per service (auth, appointment, patient, billing, notification), and that a missing or forged token gets 401 and `/api/internal/*` gets 404. A failure puts the DEV images back. | 4, 7 |
+| 8 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
+| 9 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
+| 10 | Deploy PROD | `deploy-prod.sh` | Runs `k3s/prod/deploy.sh --tag <sha> --only <services>`, then the same smoke test through the SSM tunnel. A failure puts the earlier images back. | 4 |
 
 When no service changed (docs, Terraform, `k3s/`, `ci/`), only stages 1–2 run. The build is still green: there is nothing to release.
 
-Reports (`reports/`) are archived on each build page: `changed.txt`, `gitleaks.json`, `trivy-<svc>.txt`, `ecr-digests.txt`, and the earlier and new images.
+Reports (`reports/`) are archived on each build page: `changed.txt`, `gitleaks.json`, `test/<svc>/` (lint output, `junit.xml`; the test results also show on the build page), `trivy-<svc>.txt`, `smoke-dev.txt`, `smoke-prod.txt`, `ecr-digests.txt`, and the earlier and new images.
 
 ## The same build in DEV and PROD
 
-The image is built once in stage 3. DEV runs it as `citycare-hcm-<svc>:<sha>`. Stage 8 pushes **that** image to ECR under the same `<sha>`, and PROD runs it by digest (`…-ecr-<svc>@sha256:…`). To check:
+The image is built once in stage 4. DEV runs it as `citycare-hcm-<svc>:<sha>`. Stage 9 pushes **that** image to ECR under the same `<sha>`, and PROD runs it by digest (`…-ecr-<svc>@sha256:…`). To check:
 
 ```bash
 kubectl -n citycare-dev  get deploy <svc> -o jsonpath='{..image}'     # citycare-hcm-<svc>:<sha>
@@ -55,16 +56,16 @@ A value given once is kept in the VM (`/var/lib/jenkins/casc-secrets`), so later
 
 | ID | Type | What | Variables in `vagrant/.env` | Used in |
 |---|---|---|---|---|
-| `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s | none (always created) | stages 5–6 |
+| `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s | none (always created) | stages 1, 6–7 |
 | `github` | username/password | Read access to the repo | `GITHUB_USER`, `GITHUB_TOKEN` | job checkout |
-| `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local` | `CITYCARE_SMOKE_PASSWORD` (`CITYCARE_SMOKE_USER` optional) | stages 6, 9 |
-| `aws-citycare` | username/password | **Your own** IAM access key ID (username) and secret access key (password) | `CITYCARE_AWS_ACCESS_KEY_ID`, `CITYCARE_AWS_SECRET_ACCESS_KEY` | stages 8–9 |
+| `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local` | `CITYCARE_SMOKE_PASSWORD` (`CITYCARE_SMOKE_USER` optional) | stages 7, 10 |
+| `aws-citycare` | username/password | **Your own** IAM access key ID (username) and secret access key (password) | `CITYCARE_AWS_ACCESS_KEY_ID`, `CITYCARE_AWS_SECRET_ACCESS_KEY` | stages 4 (reuse from ECR), 9–10 |
 
 PROD runs the same demo users as DEV (`seed.js`), so one smoke login serves both.
 
 ## Needed on the Jenkins VM (to be provisioned later)
 
-Vagrant provisioning for these is not done yet. Until it is, stages 1–7 work, and stage 8 stops with a message naming what's missing.
+Vagrant provisioning for these is not done yet. Until it is, stages 1–8 work, and stage 9 stops with a message naming what's missing.
 
 - **AWS CLI v2** and the **Session Manager plugin** (`session-manager-plugin`).
 - The Jenkins credential **`aws-citycare`**: set its env vars and provision, as above.
@@ -93,15 +94,18 @@ Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `
   ```
 - **Run one step by hand** (repo root):
   ```bash
+  ci/scripts/test.sh auth-service notification-service     # lint + unit tests, in Docker
   ci/scripts/build.sh auth-service
   ci/scripts/image-scan.sh auth-service
   SMOKE_USER=... SMOKE_PASSWORD=... ci/scripts/smoke-test.sh http://192.168.56.50
   ```
+  Inside a service, without Docker: `npm ci && npm run lint && npm test` (Node), or
+  `pip install -r requirements-dev.txt && ruff check . && pytest` (notification-service).
 
 ## Known limitations
 
 - **A full DEV deploy resets DEV:** its databases and secrets are created new (the seed users come back). It happens on the first build, when DEV is missing or incomplete, and when a `k3s/dev` manifest or script changes; those builds also rebuild all 7 services. A commit to one service only replaces that service. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
-- **No unit tests:** the testing gate is the smoke test (project decision).
+- **Unit tests cover logic without databases:** auth, errors, health, routing, slots, invoice totals and notification handling. Database queries are covered by the DEV smoke test, not by unit tests ([ARD-009](../Docs/ard/ARD-009-testing-in-the-pipeline.md)).
 - **Releases run one at a time:** the approval step holds Jenkins' single executor until you answer, or for up to 8 hours.
 - **First release of a service:** there is no earlier image to roll back to.
-- **MFA:** if the account requires MFA for API calls, stages 8–9 are refused and print the AWS error.
+- **MFA:** if the account requires MFA for API calls, stages 9–10 are refused and print the AWS error.

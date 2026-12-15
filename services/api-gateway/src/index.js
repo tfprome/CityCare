@@ -79,7 +79,13 @@ for (const { paths, target } of ROUTES) {
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Route not found' }));
 
-const server = app.listen(PORT, () => console.log(`[gateway] listening on ${PORT}`));
+// Listen only when started as the program (node src/index.js). The unit tests require() the app
+// and start it on a random port themselves.
+if (require.main === module) {
+  const server = app.listen(PORT, () => console.log(`[gateway] listening on ${PORT}`));
 
-// SIGTERM: stop taking requests and let the ones in flight finish. No database or broker here.
-onShutdown('gateway', [['HTTP server', () => closeServer(server)]]);
+  // SIGTERM: stop taking requests and let the ones in flight finish. No database or broker here.
+  onShutdown('gateway', [['HTTP server', () => closeServer(server)]]);
+}
+
+module.exports = { app, SERVICES, ROUTES };

@@ -71,7 +71,7 @@ smoke() {
     sleep 1
   done
   local rc=0
-  bash "$REPO_ROOT/ci/scripts/smoke-test.sh" "http://127.0.0.1:$LOCAL_PORT" || rc=$?
+  SMOKE_ENV=prod bash "$REPO_ROOT/ci/scripts/smoke-test.sh" "http://127.0.0.1:$LOCAL_PORT" || rc=$?
   kill "$PF_PID" 2>/dev/null || true
   PF_PID=""
   return $rc

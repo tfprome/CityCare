@@ -1,5 +1,5 @@
 """MongoDB persistence for notifications (the in-app inbox + email delivery log)."""
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pymongo
 from pymongo import ASCENDING, DESCENDING, MongoClient
@@ -45,7 +45,7 @@ def create(*, dedup_key: str, user_id: str, email: str | None, type_: str, title
         "meta": meta or {},
         "read": False,
         "emailStatus": "pending" if email else "skipped",
-        "createdAt": datetime.now(timezone.utc),
+        "createdAt": datetime.now(UTC),
     }
     try:
         notifications.insert_one(doc)

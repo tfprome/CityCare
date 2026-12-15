@@ -1,4 +1,4 @@
-// CityCare release pipeline: one commit on main → DEV → approval → PROD (must-have 4).
+// CityCare release pipeline: one commit on main → tests → DEV → approval → PROD (must-have 4).
 //
 // The stages only put the steps in order; every step is a script in ci/scripts/ that also runs by hand.
 // Only the services changed since the last successful build are built and released, so a change to
@@ -62,6 +62,29 @@ pipeline {
       }
     }
 
+    // Lint + unit tests of each changed service, in its Dockerfile's test stage (ci/scripts/test.sh):
+    // ESLint + node:test for the Node services, ruff + pytest for notification-service. A failure
+    // stops the release before anything is built. The runtime image does not contain the tests.
+    stage('Lint & unit test') {
+      when { expression { env.CHANGED } }
+      steps {
+        sh 'bash ci/scripts/test.sh'
+      }
+      post {
+        always {
+          script {
+            // Test results on the build page. Needs the junit plugin (vagrant/provision/50-jenkins.sh);
+            // without it the XML is still archived under reports/test/.
+            try {
+              junit allowEmptyResults: true, testResults: 'reports/test/**/junit.xml'
+            } catch (NoSuchMethodError err) {
+              echo 'junit plugin not installed: see reports/test/ in the build artifacts'
+            }
+          }
+        }
+      }
+    }
+
     // A SHA already in ECR is pulled from there instead of built again (rebuilt DEV VM, BUILD_ALL after
     // a PROD rebuild), so DEV and PROD run the same image. That needs the AWS key; without it, all build.
     stage('Build') {
@@ -104,7 +127,7 @@ pipeline {
           usernamePassword(credentialsId: 'citycare-dev-smoke-user', usernameVariable: 'SMOKE_USER', passwordVariable: 'SMOKE_PASSWORD')
         ]) {
           // A failed smoke test puts the earlier DEV images back before the build fails.
-          sh 'bash ci/scripts/smoke-test.sh http://127.0.0.1 || { bash ci/scripts/deploy-dev.sh --rollback; exit 1; }'
+          sh 'SMOKE_ENV=dev bash ci/scripts/smoke-test.sh http://127.0.0.1 || { bash ci/scripts/deploy-dev.sh --rollback; exit 1; }'
         }
       }
     }

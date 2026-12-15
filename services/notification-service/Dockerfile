@@ -10,6 +10,24 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements.txt \
  && pip uninstall -y pip setuptools wheel || true
 
+# ---- Test stages (CI only, ci/scripts/test.sh): ruff + pytest with the dev requirements ----
+# Nothing below depends on them, so a normal `docker build` skips them and the runtime image never
+# holds pytest, ruff or the tests. The results (exit codes, lint output, JUnit XML) are exported with
+#   docker build --target test-report --output type=local,dest=reports/test/notification-service .
+# The RUN never fails on purpose: test.sh reads the exit codes, so the report is exported either way.
+FROM ${PYTHON_IMAGE} AS test
+WORKDIR /app
+COPY requirements.txt requirements-dev.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements-dev.txt
+COPY . .
+RUN mkdir -p reports \
+ && { ruff check --output-format=full . > reports/lint.txt 2>&1; echo $? > reports/lint-exit; cat reports/lint.txt; } \
+ && { pytest --junitxml=reports/junit.xml; echo $? > reports/test-exit; }
+
+FROM scratch AS test-report
+COPY --from=test /app/reports /
+
 # ---- Stage 2: runtime = Python + the venv only (no pip, no build files) ----
 FROM ${PYTHON_IMAGE}
 # The base image ships its own pip; nothing needs it at runtime, so remove it (smaller attack surface).

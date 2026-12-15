@@ -9,6 +9,24 @@ COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --omit=dev --no-audit --no-fund
 
+# ---- Test stages (CI only, ci/scripts/test.sh): lint + unit tests with the dev dependencies ----
+# Nothing below depends on them, so a normal `docker build` skips them and the runtime image never
+# holds dev dependencies or tests. The results (exit codes, lint output, JUnit XML) are exported with
+#   docker build --target test-report --output type=local,dest=reports/test/<service> .
+# The RUN never fails on purpose: test.sh reads the exit codes, so the report is exported either way.
+FROM node:22-alpine${ALPINE_VERSION} AS test
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --no-audit --no-fund
+COPY . .
+RUN mkdir -p reports \
+ && { npm run --silent lint > reports/lint.txt 2>&1; echo $? > reports/lint-exit; cat reports/lint.txt; } \
+ && { npm test; echo $? > reports/test-exit; }
+
+FROM scratch AS test-report
+COPY --from=test /app/reports /
+
 # ---- Stage 2: runtime = plain Alpine + node binary (no npm / yarn / corepack) ----
 FROM alpine:${ALPINE_VERSION}
 RUN apk upgrade --no-cache \
