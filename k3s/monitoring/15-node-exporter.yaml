@@ -1,0 +1,72 @@
+# node-exporter: the node's CPU, memory, disks (/ and the data volume /var/lib/citycare-data) and network.
+# It must see the host, so it uses the host's network, PID namespace and a read-only view of /.
+# It listens on the node's internal IP only (port 9100); the PROD security group does not open 9100.
+# Namespace "monitoring-host" (privileged Pod Security, see 00-namespace-rbac.yaml) holds only this.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: monitoring-host
+  labels: { app.kubernetes.io/name: node-exporter, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: node-exporter }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: node-exporter, app.kubernetes.io/part-of: citycare-monitoring }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: node-exporter
+          image: prom/node-exporter:v1.13.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --web.listen-address=$(HOST_IP):9100
+            - --path.rootfs=/host/root
+            - --path.procfs=/host/proc
+            - --path.sysfs=/host/sys
+            # Container and k3s mounts would add hundreds of series about the same disk.
+            - --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|var/lib/kubelet|var/lib/rancher|var/lib/docker|var/lib/containerd|mnt/wsl|mnt/[a-z]|usr/lib/wsl)($|/)
+            - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|erofs|sysfs|tracefs|tmpfs|9p)$
+            - --collector.netclass.ignored-devices=^(veth.*|cni.*|flannel.*|lo)$
+            - --collector.netdev.device-exclude=^(veth.*|cni.*|flannel.*|lo)$
+          env:
+            - name: HOST_IP
+              valueFrom: { fieldRef: { fieldPath: status.hostIP } }
+          ports:
+            - { name: metrics, containerPort: 9100 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: root, mountPath: /host/root, readOnly: true }
+            - { name: proc, mountPath: /host/proc, readOnly: true }
+            - { name: sys, mountPath: /host/sys, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /, port: 9100 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 10m, memory: 24Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+      tolerations:
+        - operator: Exists
+      volumes:
+        - name: root
+          hostPath: { path: / }
+        - name: proc
+          hostPath: { path: /proc }
+        - name: sys
+          hostPath: { path: /sys }

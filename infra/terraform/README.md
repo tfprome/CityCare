@@ -111,6 +111,7 @@ It proves 3 things: the server is replaced from code, the app comes back with th
 
 ## Notes
 - Ingress is limited to `allowed_ingress_cidrs` in `prod/terraform.tfvars` (the office IP while building). Set `["0.0.0.0/0"]` and apply before the checkpoint and the final demo. There is no public health probe (Lambda) for this reason. The in-cluster `health-alert` CronJob checks the app from inside. Known gap: k3s itself down on a healthy server isn't reported while the PC is off.
+- Holidays: `holiday_dates` in `prod/variables.tf` (now 16 and 25 Dec 2026). The weekday start is split into date windows around them, so the server is not started on a holiday: it stops at 19:00 the evening before, as usual, and starts again at 09:00 on the next working day (17 Dec and 28 Dec). A window is removed once its last 09:00 start has passed (AWS refuses a schedule that can never fire), so after 09:00 on 15 Dec only `start-after-20261216`, `start-after-20261225` and `stop` remain. Past dates are ignored.
 - Schedules can't be tagged and sit in the `default` group: a custom schedule group can't be deleted under the trainee policy. Their names carry the `trainee-30256-` prefix. (An empty `trainee-30256-citycare-schedules` group from an earlier run is left over: the trainer has to delete it.)
 - `ignore_changes = [ami]`: a new Ubuntu AMI does not replace the server on a routine apply. A rebuild picks it up.
 - Root (20 GB) + data (10 GB) = 30 GB. A precondition in `prod/ec2.tf` refuses anything bigger.

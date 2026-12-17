@@ -120,7 +120,7 @@ done
 step "Secrets from SSM Parameter Store ($PARAM_PATH)"
 names=(mongo-root-password auth-db-password patient-db-password notification-db-password
        mysql-root-password appointment-db-password billing-db-password rabbitmq-password
-       jwt-secret internal-api-key)
+       jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password)
 declare -A S
 while IFS=$'\t' read -r name value; do
   S[${name##*/}]=$value
@@ -145,6 +145,8 @@ printf '%s\n' "MYSQL_ROOT_PASSWORD=${S[mysql-root-password]}" \
   | put_secret mysql-admin
 printf '%s\n' "RABBITMQ_DEFAULT_USER=hcm" "RABBITMQ_DEFAULT_PASS=${S[rabbitmq-password]}" | put_secret rabbitmq
 printf '%s\n' "JWT_SECRET=${S[jwt-secret]}" "INTERNAL_API_KEY=${S[internal-api-key]}" | put_secret app-shared
+printf '%s\n' "MYSQL_EXPORTER_PASSWORD=${S[mysql-exporter-password]}" "MONGO_EXPORTER_PASSWORD=${S[mongo-exporter-password]}" \
+  | put_secret db-exporters
 
 # Per-service secrets: each service gets only its own database user and the broker URL.
 amqp="amqp://hcm:${S[rabbitmq-password]}@rabbitmq:5672"
@@ -156,6 +158,8 @@ printf '%s\n' "MONGO_URI=$(mongo_uri patient_svc patient-db-password hcm_patient
 printf '%s\n' "MONGO_URI=$(mongo_uri notification_svc notification-db-password hcm_notifications)" "RABBITMQ_URL=$amqp" | put_secret notification-service
 printf '%s\n' "MYSQL_URI=$(mysql_uri appointment_svc appointment-db-password hcm_appointments)" "RABBITMQ_URL=$amqp" | put_secret appointment-service
 printf '%s\n' "MYSQL_URI=$(mysql_uri billing_svc billing-db-password hcm_billing)" "RABBITMQ_URL=$amqp" | put_secret billing-service
+# Kept until the exporters' database users are set (step 6), then dropped too.
+declare -A EXPORTER=([mysql]=${S[mysql-exporter-password]} [mongo]=${S[mongo-exporter-password]})
 unset amqp S
 
 # ---------------------------------------------------------------- 6. infrastructure
@@ -163,6 +167,30 @@ step "Databases, broker and mail sink"
 apply 10-mongo.yaml 11-mysql.yaml 12-rabbitmq.yaml 13-mailhog.yaml
 for sts in "${STATEFULSETS[@]}"; do kubectl -n "$NS" rollout status "statefulset/$sts" --timeout=300s; done
 kubectl -n "$NS" rollout status deployment/mailhog --timeout=180s
+
+# The database init scripts ran once, when the data volume was new, so the exporters' users are made
+# here, on every deploy: created if missing, password and rights reset to match SSM. The new password
+# goes in on stdin; the root password is read inside the container from its own environment.
+step "Database monitoring users and exporters"
+printf '%s\n' \
+  "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${EXPORTER[mysql]}' WITH MAX_USER_CONNECTIONS 3;" \
+  "ALTER USER 'exporter'@'%' IDENTIFIED BY '${EXPORTER[mysql]}' WITH MAX_USER_CONNECTIONS 3;" \
+  "GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'%';" \
+  "GRANT SELECT ON performance_schema.* TO 'exporter'@'%';" \
+  | kubectl -n "$NS" exec -i mysql-0 -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 --protocol=TCP' \
+  || die "could not create the MySQL exporter user"
+echo "mysql   exporter user ok"
+printf '%s\n' \
+  "const pwd = '${EXPORTER[mongo]}';" \
+  "const admin = connect('mongodb://127.0.0.1:27017/admin');" \
+  "admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD);" \
+  "const roles = [{ role: 'clusterMonitor', db: 'admin' }, { role: 'read', db: 'local' }];" \
+  "if (admin.getUser('exporter')) admin.updateUser('exporter', { pwd, roles }); else admin.createUser({ user: 'exporter', pwd, roles });" \
+  | kubectl -n "$NS" exec -i mongo-0 -c mongo -- mongosh --quiet --nodb --norc --file /dev/stdin \
+  || die "could not create the MongoDB exporter user"
+echo "mongo   exporter user ok"
+unset EXPORTER
+apply 14-db-exporters.yaml
 
 # ---------------------------------------------------------------- 7. applications
 step "Applications, ingress, autoscaling, network policies and health alert"
@@ -193,4 +221,5 @@ API health:           curl -s http://$ip/api/health
 kubectl:              keep a tunnel open with
                         aws ssm start-session --target $INSTANCE_ID --document-name AWS-StartPortForwardingSession --parameters portNumber=6443,localPortNumber=$PROD_K8S_PORT
                       then: KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS get pods
+Monitoring:           k3s/monitoring/deploy.sh prod (once; it is not part of the app deploy)
 EOF

@@ -21,6 +21,7 @@ This folder holds one record for each service, covering **why the service exists
 | 007 | [Frontend](ARD-007-frontend.md) | React + Vite single-page app, built to static files and served by nginx | Accepted |
 | 008 | [Messaging (RabbitMQ)](ARD-008-messaging-rabbitmq.md) | One RabbitMQ topic exchange for background work between services | Accepted |
 | 009 | [Testing in the pipeline](ARD-009-testing-in-the-pipeline.md) | Lint + unit tests in each Dockerfile's test stage before the build; read-only API smoke test after every rollout | Accepted |
+| 010 | [Monitoring in each cluster](ARD-010-monitoring-in-cluster.md) | Prometheus, Alertmanager, Loki, Alloy and Grafana in a `monitoring` namespace in DEV and PROD, instead of a monitoring VM; PROD alerts through SNS | Accepted |
 
 ## 2. The system at a glance
 

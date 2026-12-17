@@ -59,7 +59,8 @@ The setup lives in `vagrant/provision/*.sh` and is safe to re-run with `vagrant 
 | `10-mongo.yaml` | MongoDB 7 (StatefulSet, 2 Gi). Its init script creates one `readWrite` user per database. |
 | `11-mysql.yaml` | MySQL 8.4 (StatefulSet, 2 Gi). Its init script creates one database and one user per service. |
 | `12-rabbitmq.yaml` | RabbitMQ 3.13 (StatefulSet, 1 Gi). |
-| `13-mailhog.yaml` | MailHog catches every email sent in DEV. |
+| `13-mailhog.yaml` | MailHog catches every email sent in DEV, including the monitoring alerts. |
+| `14-db-exporters.yaml` | mysqld-exporter and mongodb-exporter for Prometheus (`k3s/monitoring`). `deploy.sh` creates their read-only `exporter` users in MySQL and MongoDB on every run. |
 | `20`–`24-*.yaml` | The five business services. Each file holds a ConfigMap with non-secret settings, a Deployment and a Service. |
 | `30-api-gateway.yaml` | API gateway. It has no secrets. |
 | `31-frontend.yaml` | nginx serving the React app. It also proxies `/api/` to the gateway. |
@@ -78,6 +79,7 @@ The setup lives in `vagrant/provision/*.sh` and is safe to re-run with `vagrant 
 | `app-shared` | `JWT_SECRET`, `INTERNAL_API_KEY` | the 5 business services | once; new values with `--rotate-secrets` |
 | `auth-service`, `patient-service`, `notification-service` | `MONGO_URI` for that service's own DB user, `RABBITMQ_URL` | that service only | rebuilt from the secrets above on every run |
 | `appointment-service`, `billing-service` | `MYSQL_URI` for that service's own DB user, `RABBITMQ_URL` | that service only | rebuilt on every run |
+| `db-exporters` | Passwords of the read-only `exporter` users (MySQL: PROCESS, REPLICATION CLIENT, SELECT on performance_schema; MongoDB: clusterMonitor) | the 2 exporters | once, then kept |
 
 - **How values are made:** values come from `openssl rand -hex`. They go to `kubectl` through a pipe, so they are never written to a file, printed, or put on a command line.
 - **Why existing Secrets are kept:** the database volumes are initialised with the first passwords, so changing them would lock the services out. To start over with new database passwords, run `./destroy.sh` and then `./deploy.sh`. This also wipes the data.

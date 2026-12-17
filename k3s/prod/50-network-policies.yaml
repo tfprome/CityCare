@@ -146,6 +146,7 @@ spec:
         - podSelector: { matchLabels: { app.kubernetes.io/name: auth-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: patient-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: notification-service } }
+        - podSelector: { matchLabels: { app.kubernetes.io/name: mongodb-exporter } }
       ports:
         - { protocol: TCP, port: 27017 }
 ---
@@ -163,6 +164,7 @@ spec:
     - from:
         - podSelector: { matchLabels: { app.kubernetes.io/name: appointment-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: billing-service } }
+        - podSelector: { matchLabels: { app.kubernetes.io/name: mysqld-exporter } }
       ports:
         - { protocol: TCP, port: 3306 }
 ---
@@ -202,9 +204,9 @@ spec:
       ports:
         - { protocol: TCP, port: 1025 }
 ---
-# Prometheus (namespace "monitoring", k3s/monitoring) scrapes /metrics on the service ports and
-# RabbitMQ's metrics port (15692). It can reach these ports and nothing else in this namespace; the
-# /internal endpoints on the same ports still need the internal key.
+# Prometheus (namespace "monitoring", k3s/monitoring) scrapes /metrics on the service ports,
+# RabbitMQ's metrics port (15692) and the database exporters (9104, 9216). It can reach these ports and
+# nothing else in this namespace; the /internal endpoints on the same ports still need the internal key.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -216,7 +218,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [auth-service, patient-service, appointment-service, billing-service, notification-service, api-gateway, rabbitmq]
+        values: [auth-service, patient-service, appointment-service, billing-service, notification-service, api-gateway, rabbitmq, mysqld-exporter, mongodb-exporter]
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -232,3 +234,5 @@ spec:
         - { protocol: TCP, port: 5000 }
         - { protocol: TCP, port: 8000 }
         - { protocol: TCP, port: 15692 }
+        - { protocol: TCP, port: 9104 }
+        - { protocol: TCP, port: 9216 }
