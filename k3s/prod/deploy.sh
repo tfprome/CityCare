@@ -122,10 +122,18 @@ names=(mongo-root-password auth-db-password patient-db-password notification-db-
        mysql-root-password appointment-db-password billing-db-password rabbitmq-password
        jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password)
 declare -A S
-while IFS=$'\t' read -r name value; do
-  S[${name##*/}]=$value
-done < <(aws ssm get-parameters --with-decryption --names "${names[@]/#/$PARAM_PATH/}" \
-           --query 'Parameters[].[Name,Value]' --output text)
+# GetParameters takes at most 10 names per call, so fetch in batches. A failed call stops here with the
+# AWS error, instead of every parameter looking "missing" below.
+for ((i = 0; i < ${#names[@]}; i += 10)); do
+  batch=("${names[@]:i:10}")
+  out=$(aws ssm get-parameters --with-decryption --names "${batch[@]/#/$PARAM_PATH/}" \
+          --query 'Parameters[].[Name,Value]' --output text) \
+    || die "could not read the SSM parameters under $PARAM_PATH (see the AWS error above)"
+  while IFS=$'\t' read -r name value; do
+    if [[ -n $name ]]; then S[${name##*/}]=$value; fi
+  done <<< "$out"
+done
+unset out
 for n in "${names[@]}"; do
   [[ -n ${S[$n]:-} ]] || die "SSM parameter $PARAM_PATH/$n is missing. Run infra/scripts/prod-secrets.sh"
 done
