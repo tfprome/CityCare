@@ -28,4 +28,4 @@ def send(to: str, subject: str, body: str) -> None:
     )
     with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=10) as smtp:
         smtp.send_message(msg)
-    log.info("email sent to %s: %s", to, subject)
+    log.info("email sent: %s", subject)

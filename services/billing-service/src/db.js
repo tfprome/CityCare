@@ -1,4 +1,5 @@
 const mysql = require('mysql2/promise');
+const { log } = require('./lib/logger');
 
 const pool = mysql.createPool({
   uri: process.env.MYSQL_URI,
@@ -60,10 +61,10 @@ async function init(retries = 30) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       for (const sql of SCHEMA) await pool.query(sql);
-      console.log('[db] MySQL schema ready');
+      log.info('[db] MySQL schema ready');
       return;
     } catch (err) {
-      console.log(`[db] MySQL not ready (${attempt}/${retries}): ${err.message}`);
+      log.warn(`[db] MySQL not ready (${attempt}/${retries}): ${err.message}`);
       await new Promise((r) => setTimeout(r, 2000));
     }
   }

@@ -2,6 +2,8 @@
 // Publishers emit domain events; each consumer owns a durable queue bound to the keys it cares about.
 const amqp = require('amqplib');
 const { isShuttingDown } = require('./shutdown');
+const { log, currentRequestId, runWithRequestId } = require('./logger');
+const { eventsPublished, eventsConsumed } = require('./metrics');
 
 const EXCHANGE = 'hcm.events';
 let connection = null;
@@ -15,18 +17,18 @@ async function connect(url, retries = 30) {
       const conn = await amqp.connect(url);
       conn.on('close', () => {
         // Closed by us during a graceful shutdown: expected, not an error.
-        if (isShuttingDown()) return console.log('[events] RabbitMQ connection closed');
+        if (isShuttingDown()) return log.info('[events] RabbitMQ connection closed');
         // Lost unexpectedly: let the container orchestrator restart us with a clean connection.
-        console.error('[events] RabbitMQ connection closed, exiting');
+        log.error('[events] RabbitMQ connection closed, exiting');
         process.exit(1);
       });
       connection = conn;
       channel = await conn.createChannel();
       await channel.assertExchange(EXCHANGE, 'topic', { durable: true });
-      console.log('[events] connected to RabbitMQ');
+      log.info('[events] connected to RabbitMQ');
       return channel;
     } catch (err) {
-      console.log(`[events] RabbitMQ not ready (${attempt}/${retries}): ${err.message}`);
+      log.warn(`[events] RabbitMQ not ready (${attempt}/${retries}): ${err.message}`);
       await sleep(2000);
     }
   }
@@ -35,14 +37,19 @@ async function connect(url, retries = 30) {
 
 function publish(routingKey, data) {
   if (!channel) {
-    console.error(`[events] cannot publish ${routingKey}: not connected`);
+    log.error(`[events] cannot publish ${routingKey}: not connected`);
     return false;
   }
   const message = { event: routingKey, occurredAt: new Date().toISOString(), data };
-  console.log(`[events] -> ${routingKey}`);
+  log.info(`[events] -> ${routingKey}`, { routing_key: routingKey });
+  eventsPublished.inc({ routing_key: routingKey });
+  // The request id travels in a header, so the consumer's logs carry the id of the request that
+  // caused the event.
+  const requestId = currentRequestId();
   return channel.publish(EXCHANGE, routingKey, Buffer.from(JSON.stringify(message)), {
     persistent: true,
     contentType: 'application/json',
+    headers: requestId ? { 'x-request-id': requestId } : {},
   });
 }
 
@@ -51,23 +58,29 @@ async function subscribe(queue, routingKeys, handler) {
   await ch.assertQueue(queue, { durable: true });
   for (const key of routingKeys) await ch.bindQueue(queue, EXCHANGE, key);
   await ch.prefetch(10);
-  await ch.consume(queue, async (msg) => {
+  await ch.consume(queue, (msg) => {
     if (!msg) return;
     const key = msg.fields.routingKey;
-    try {
-      const body = JSON.parse(msg.content.toString());
-      console.log(`[events] <- ${key}`);
-      await handler(body.data, key);
-      ch.ack(msg);
-    } catch (err) {
-      // Channel closed by a shutdown while the handler ran: RabbitMQ redelivers the message.
-      if (isShuttingDown()) return;
-      console.error(`[events] handler failed for ${key}: ${err.message}`);
-      // Retry once, then drop to avoid poison-message loops.
-      ch.nack(msg, false, !msg.fields.redelivered);
-    }
+    // Handle the message under the publisher's request id (a new one if it sent none).
+    return runWithRequestId(msg.properties.headers?.['x-request-id'], async () => {
+      try {
+        const body = JSON.parse(msg.content.toString());
+        log.info(`[events] <- ${key}`, { routing_key: key });
+        await handler(body.data, key);
+        ch.ack(msg);
+        eventsConsumed.inc({ routing_key: key, result: 'ok' });
+      } catch (err) {
+        // Channel closed by a shutdown while the handler ran: RabbitMQ redelivers the message.
+        if (isShuttingDown()) return;
+        // Retry once, then drop to avoid poison-message loops.
+        const retry = !msg.fields.redelivered;
+        log.error(`[events] handler failed for ${key}: ${err.message}`, { routing_key: key, retry });
+        ch.nack(msg, false, retry);
+        eventsConsumed.inc({ routing_key: key, result: retry ? 'retry' : 'dropped' });
+      }
+    });
   });
-  console.log(`[events] consuming ${queue} [${routingKeys.join(', ')}]`);
+  log.info(`[events] consuming ${queue} [${routingKeys.join(', ')}]`);
 }
 
 // True once connected. An unexpected close exits the process (see connect), so no stale state.

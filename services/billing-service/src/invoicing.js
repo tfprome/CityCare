@@ -2,6 +2,7 @@
 const { pool } = require('./db');
 const events = require('./lib/events');
 const { callService } = require('./lib/http');
+const { log } = require('./lib/logger');
 const { computeTotals, invoiceNumber: makeInvoiceNumber } = require('./totals');
 
 const TAX_RATE = Number(process.env.TAX_RATE ?? 0.05);
@@ -45,7 +46,7 @@ async function onAppointmentCompleted(data) {
     conn.release();
   }
 
-  console.log(`[billing] invoice ${invoiceNumber} raised for appointment ${appt.appointmentId}`);
+  log.info(`[billing] invoice ${invoiceNumber} raised for appointment ${appt.appointmentId}`);
   events.publish('invoice.created', {
     invoiceId,
     invoiceNumber,

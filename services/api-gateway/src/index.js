@@ -1,10 +1,11 @@
 // Single public entry point. Routes /api/* to the owning service; internal endpoints are never exposed.
 const express = require('express');
-const morgan = require('morgan');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { createProxyMiddleware } = require('http-proxy-middleware');
 const { onShutdown, closeServer, isShuttingDown } = require('./lib/shutdown');
+const { log, requestContext, routeOf } = require('./lib/logger');
+const { httpMetrics, metricsHandler } = require('./lib/metrics');
 
 const PORT = process.env.PORT || 8000;
 const SERVICES = {
@@ -23,15 +24,34 @@ const ROUTES = [
   { paths: ['/api/notifications'], target: SERVICES.notification },
 ];
 
+// Metrics route label for a proxied request: the ROUTES prefix it matched ("/api/appointments").
+// The gateway's own routes (/api/health) have a template; anything else is "unmatched".
+function gatewayRoute(req) {
+  const own = routeOf(req);
+  if (own !== 'unmatched') return own;
+  // originalUrl, not path: the proxy's pathRewrite has already removed /api from req.url.
+  const path = req.originalUrl.split('?')[0];
+  for (const { paths } of ROUTES) {
+    const hit = paths.find((p) => path === p || path.startsWith(`${p}/`));
+    if (hit) return hit;
+  }
+  return 'unmatched';
+}
+
 const app = express();
 app.disable('x-powered-by');
+// The request id starts here when the caller (nginx) sent none, and requestContext puts it in
+// req.headers, so the proxy passes it to the service. These metrics are the source of the SLO.
+app.use(requestContext);
+app.use(httpMetrics({ route: gatewayRoute }));
 app.use(cors({ origin: (process.env.CORS_ORIGIN || '*').split(','), credentials: true }));
-app.use(morgan('dev'));
 
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/auth/login', rateLimit({ windowMs: 15 * 60_000, limit: 20, message: { error: 'Too many login attempts, try again later' } }));
 
-// The gateway's own probes (it has no dependencies of its own). Not under /api, so not public via nginx.
+// The gateway's own probes and metrics (it has no dependencies of its own). Not under /api, so not
+// public via nginx.
+app.get('/metrics', metricsHandler);
 app.get('/live', (req, res) => res.json({ service: 'api-gateway', status: 'ok' }));
 // 503 once SIGTERM is received, so Kubernetes stops sending traffic before the pod closes.
 app.get('/health', (req, res) =>
@@ -45,7 +65,7 @@ app.get('/api/health', async (req, res) => {
   const results = await Promise.all(
     Object.entries(SERVICES).map(async ([name, url]) => {
       try {
-        const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) });
+        const r = await fetch(`${url}/health`, { headers: { 'x-request-id': req.id }, signal: AbortSignal.timeout(3000) });
         const body = await r.json().catch(() => ({}));
         return [name, { status: r.ok ? 'up' : 'degraded', checks: body.checks || {} }];
       } catch {
@@ -68,7 +88,7 @@ for (const { paths, target } of ROUTES) {
       proxyTimeout: 15_000,
       on: {
         error: (err, req, res) => {
-          console.error(`[gateway] ${req.method} ${req.url} -> ${target}: ${err.message}`);
+          log.error(`[gateway] ${req.method} ${req.url} -> ${target}: ${err.message}`, { target, request_id: req.id });
           if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: 'Service temporarily unavailable' }));
         },
@@ -82,7 +102,7 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Route not found' })
 // Listen only when started as the program (node src/index.js). The unit tests require() the app
 // and start it on a random port themselves.
 if (require.main === module) {
-  const server = app.listen(PORT, () => console.log(`[gateway] listening on ${PORT}`));
+  const server = app.listen(PORT, () => log.info(`[gateway] listening on ${PORT}`));
 
   // SIGTERM: stop taking requests and let the ones in flight finish. No database or broker here.
   onShutdown('gateway', [['HTTP server', () => closeServer(server)]]);

@@ -7,6 +7,7 @@
 //               sending traffic before the pod closes.
 const express = require('express');
 const { isShuttingDown } = require('./shutdown');
+const { log } = require('./logger');
 
 const TIMEOUT_MS = 2000;
 
@@ -32,7 +33,7 @@ function healthRoutes(service, checks) {
           await withTimeout(Promise.resolve().then(check), TIMEOUT_MS);
           return [name, 'up'];
         } catch (err) {
-          console.error(`[health] ${name} check failed: ${err.message}`);
+          log.error(`[health] ${name} check failed: ${err.message}`, { check: name });
           return [name, 'down'];
         }
       })

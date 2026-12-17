@@ -1,6 +1,7 @@
 // Doctor directory kept in sync with auth-service (event-driven + startup reconciliation).
 const { pool } = require('./db');
 const { callService } = require('./lib/http');
+const { log } = require('./lib/logger');
 
 const toTime = (t, fallback) => {
   const v = t || fallback;
@@ -33,20 +34,20 @@ async function syncFromAuth(retries = 30) {
     try {
       const doctors = await callService(`${process.env.AUTH_SERVICE_URL}/internal/users?role=doctor`);
       for (const d of doctors) await upsertDoctor(d);
-      console.log(`[doctors] synced ${doctors.length} doctors from auth-service`);
+      log.info(`[doctors] synced ${doctors.length} doctors from auth-service`);
       return;
     } catch (err) {
-      console.log(`[doctors] auth-service not ready (${attempt}/${retries}): ${err.message}`);
+      log.warn(`[doctors] auth-service not ready (${attempt}/${retries}): ${err.message}`);
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
-  console.error('[doctors] giving up initial sync; will rely on events');
+  log.error('[doctors] giving up initial sync; will rely on events');
 }
 
 async function onUserEvent(data, key) {
   if (key === 'user.registered' && data.role === 'doctor') {
     await upsertDoctor(data);
-    console.log(`[doctors] added ${data.name}`);
+    log.info(`[doctors] added ${data.name}`);
   }
   if (key === 'user.status_changed' && data.role === 'doctor') {
     await pool.query('UPDATE doctors SET active = ? WHERE user_id = ?', [data.active ? 1 : 0, data.userId]);

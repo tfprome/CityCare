@@ -41,6 +41,8 @@ spec:
   template:
     metadata:
       labels: { app.kubernetes.io/name: billing-service, app.kubernetes.io/part-of: citycare, environment: dev }
+      # Scraped by Prometheus (k3s/monitoring), from inside the cluster only.
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "4004", prometheus.io/path: /metrics }
     spec:
       automountServiceAccountToken: false
       securityContext:

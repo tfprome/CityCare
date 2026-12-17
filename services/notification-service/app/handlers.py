@@ -28,7 +28,7 @@ def notify(*, dedup_key, user_id, email, type_, title, message, meta=None) -> bo
             mailer.send(email, title, message)
             store.set_email_status(doc["_id"], "sent")
         except Exception as exc:  # email failure must not lose the in-app notification
-            log.warning("email to %s failed: %s", email, exc)
+            log.warning("email for notification %s failed: %s", doc["_id"], exc)
             store.set_email_status(doc["_id"], "failed", str(exc))
     return True
 

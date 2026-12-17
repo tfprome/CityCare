@@ -28,6 +28,8 @@ spec:
   template:
     metadata:
       labels: { app.kubernetes.io/name: rabbitmq, app.kubernetes.io/part-of: citycare, environment: prod }
+      # Scraped by Prometheus (k3s/monitoring), from inside the cluster only.
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "15692", prometheus.io/path: /metrics }
     spec:
       automountServiceAccountToken: false
       # Time for a clean database shutdown when the node is stopped at night.
@@ -47,6 +49,7 @@ spec:
           ports:
             - { name: amqp, containerPort: 5672 }
             - { name: management, containerPort: 15672 }
+            - { name: metrics, containerPort: 15692 }  # rabbitmq_prometheus (enabled in the image)
           volumeMounts:
             - { name: data, mountPath: /var/lib/rabbitmq }
           # Cheap probes: without CPU credits the t3a node is throttled to ~0.4 vCPU, and exec probes

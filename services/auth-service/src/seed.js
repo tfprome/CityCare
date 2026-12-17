@@ -2,6 +2,7 @@
 const bcrypt = require('bcryptjs');
 const User = require('./models/User');
 const events = require('./lib/events');
+const { log } = require('./lib/logger');
 
 const DOCTORS = [
   { name: 'Dr. Ayesha Rahman', email: 'ayesha@hcm.local', specialty: 'Cardiology', fee: 1500, bio: 'Interventional cardiologist, 12 years of practice.' },
@@ -12,7 +13,7 @@ const DOCTORS = [
 
 async function seed() {
   if (await User.exists({})) return;
-  console.log('[seed] creating default accounts');
+  log.info('[seed] creating default accounts');
   const hash = (p) => bcrypt.hash(p, 10);
 
   await User.create({ name: 'System Admin', email: 'admin@hcm.local', role: 'admin', passwordHash: await hash('admin123') });
@@ -23,7 +24,7 @@ async function seed() {
     // Same event as an admin-created doctor, so appointment-service adds them to its directory.
     events.publish('user.registered', { userId: user._id.toString(), ...user.toPublic() });
   }
-  console.log('[seed] done (admin@hcm.local / admin123, doctors use doctor123)');
+  log.info('[seed] done (admin@hcm.local / admin123, doctors use doctor123)');
 }
 
 module.exports = seed;
