@@ -1,0 +1,72 @@
+# Grafana Alloy: follows the logs of the app and monitoring pods and pushes them to Loki (config/alloy.alloy,
+# ConfigMap "alloy-config", created by deploy.sh). Replaces Promtail, which reached end of life in 2026.
+# Reads logs through the API server (RBAC: pods, pods/log), so no hostPath and no root.
+# Where it has read up to is kept on an emptyDir: after a restart some recent lines may be sent again,
+# and Loki drops exact duplicates.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: alloy, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: alloy }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: alloy, app.kubernetes.io/part-of: citycare-monitoring }
+      annotations:
+        citycare/config-hash: alloy
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "12345"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: alloy
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: alloy
+          image: grafana/alloy:v1.23.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - /etc/alloy/config.alloy
+            - --storage.path=/var/lib/alloy/data
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --disable-reporting
+          env:
+            - { name: HOME, value: /tmp }
+          ports:
+            - { name: http, containerPort: 12345 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/alloy, readOnly: true }
+            - { name: data, mountPath: /var/lib/alloy }
+            - { name: tmp, mountPath: /tmp }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: 12345 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /-/healthy, port: 12345 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { cpu: 300m, memory: 192Mi }
+      volumes:
+        - name: config
+          configMap: { name: alloy-config }
+        - name: data
+          emptyDir: { sizeLimit: 128Mi }
+        - name: tmp
+          emptyDir: { sizeLimit: 32Mi }

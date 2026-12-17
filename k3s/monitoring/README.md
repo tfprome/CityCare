@@ -1,0 +1,159 @@
+# CityCare monitoring: Prometheus, Alertmanager, Loki, Alloy, Grafana
+
+Metrics, logs and alerts for CityCare, one stack inside each cluster (DEV and PROD), in the namespace `monitoring`. Plain manifests, no Helm, no operator. Why it runs in the cluster and not on a separate VM: [ARD-010](../../Docs/ard/ARD-010-monitoring-in-cluster.md).
+
+```text
+ citycare-<env>                         monitoring                                    out
+ ─────────────                          ──────────                                    ───
+ 6 services  /metrics ──┐
+ rabbitmq    :15692   ──┤  scrape 30 s
+ mysqld-exporter :9104──┼──────────────▶ Prometheus ──rules──▶ Alertmanager ──▶ DEV:  MailHog (email)
+ mongodb-exporter:9216──┤                (8 days)                           └─▶ PROD: SNS topic (email)
+ kubelet/cAdvisor     ──┤                    ▲
+ kube-state-metrics   ──┤                    │
+ node-exporter (monitoring-host) ───────────┘│
+                                              │
+ pod logs ── API (pods/log) ──▶ Alloy ──▶ Loki (7 days)
+                                              │
+                                   Grafana ◀──┴── kubectl port-forward (no ingress)
+```
+
+## Deploy
+
+**Jenkins deploys it.** Stage *Monitoring DEV* runs `deploy.sh dev` when a file here changes (README edits excepted), on the first build, or when the `monitoring` namespace is missing in DEV. Stage *Monitoring PROD* runs `deploy.sh prod` after the PROD approval. See `ci/README.md`.
+
+By hand (same script, safe to run again):
+
+```bash
+./k3s/monitoring/deploy.sh dev     # the cluster of the current kubectl context
+./k3s/monitoring/deploy.sh prod    # through SSM, like k3s/prod/deploy.sh (needs aws, session-manager-plugin)
+```
+
+Before the first PROD deploy, the SSM parameter `grafana-admin-password` must exist: run `infra/scripts/prod-secrets.sh`, which creates only the missing ones. The same run adds `mysql-exporter-password` and `mongo-exporter-password`, which `k3s/prod/deploy.sh` now needs.
+
+A component restarts only when its own configuration changed. `deploy.sh` hashes each configuration into the pod annotation `citycare/config-hash`.
+
+## Open the UIs
+
+Nothing here has an ingress. Use port-forward. In PROD, keep the SSM tunnel to the k3s API open first (`k3s/prod/README.md`, "Reaching the cluster") and set `KUBECONFIG=~/.kube/citycare-prod.yaml`.
+
+```bash
+kubectl -n monitoring port-forward svc/grafana 3000:3000         # http://localhost:3000, user admin
+kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.GF_SECURITY_ADMIN_PASSWORD}' | base64 -d; echo
+kubectl -n monitoring port-forward svc/prometheus 9090:9090      # http://localhost:9090/targets
+kubectl -n monitoring port-forward svc/alertmanager 9093:9093    # http://localhost:9093 (silences)
+kubectl -n citycare-dev port-forward svc/mailhog 8025:8025       # DEV alert emails: http://localhost:8025
+```
+
+## Files
+
+| File | Contents |
+|---|---|
+| `00-namespace-rbac.yaml` | Namespaces `monitoring` (Pod Security `baseline` enforced, `restricted` warned) and `monitoring-host` (privileged, node-exporter only). Read-only ClusterRoles for Prometheus, kube-state-metrics and Alloy. |
+| `10-prometheus.yaml` | Prometheus v3, 8 days or 1 GB of history on a 2 Gi `local-path` volume. |
+| `11-alertmanager.yaml` | Alertmanager. Config from `alertmanager/<env>.yml`. |
+| `12-loki.yaml` | Loki 3, single binary, 7 days of logs on a 2 Gi `local-path` volume. |
+| `13-alloy.yaml` | Grafana Alloy: ships pod logs to Loki through the API. Replaces Promtail (end of life). |
+| `14-kube-state-metrics.yaml` | Object state: available replicas, restarts, OOM kills, CronJob runs. |
+| `15-node-exporter.yaml` | Node CPU, memory, disks (`/` and `/var/lib/citycare-data`), network. |
+| `20-grafana.yaml` | Grafana 11.6 with provisioned datasources and dashboards. |
+| `50-network-policies.yaml` | Default deny in `monitoring`, then one rule per path (scrape, Grafana → Prometheus/Loki/Alertmanager, Alloy → Loki). |
+| `config/prometheus.yml` | Scrape jobs. `APP_NS` and `ENV` are filled in by `deploy.sh`. |
+| `config/loki.yaml`, `config/alloy.alloy` | Log storage and shipping. |
+| `config/grafana-*.yaml` | Datasources (uids `prometheus`, `loki`, `alertmanager`) and the dashboard folder. |
+| `alertmanager/dev.yml`, `prod.yml`, `citycare.tmpl` | Routing (same tree in both), receivers, and the plain-text message. |
+| `rules/*.yaml` | Alert and recording rules (#660910, #660911). |
+| `dashboards/*.json` | Grafana dashboards (#660909). |
+
+The database exporters are **not** here. They run next to the databases in the app namespace (`k3s/<env>/14-db-exporters.yaml`) and are deployed by `k3s/<env>/deploy.sh`, which also creates their read-only database users.
+
+## What is scraped
+
+| Job | Targets | How |
+|---|---|---|
+| `pods` | every pod with `prometheus.io/scrape: "true"` in the app namespace, `monitoring`, `monitoring-host` and `kube-system` | annotations `prometheus.io/port` and `/path`. The `job` label is the app name (`app.kubernetes.io/name`), so `up{job="billing-service"}` |
+| `kube-state-metrics` | kube-state-metrics | its own job: `honor_labels` keeps the namespace and pod of the object it describes |
+| `kubelet-cadvisor` | each node's kubelet, `:10250/metrics/cadvisor` | ServiceAccount token, TLS verified with the cluster CA. Only container CPU, memory and network are kept |
+| `prometheus` | itself | |
+
+What the app namespace exposes:
+
+| Target | Port | Metrics |
+|---|---|---|
+| auth, patient, appointment, billing, notification, api-gateway | service port | `http_requests_total{service,method,route,status}`, `http_request_duration_seconds` (bucket at 0.5 s for the SLO), `events_published_total`, `events_consumed_total{result}`, process metrics |
+| rabbitmq | 15692 | built-in `rabbitmq_prometheus` plugin: queues, consumers, messages |
+| mysqld-exporter | 9104 | `mysql_up`, connections, queries, InnoDB |
+| mongodb-exporter | 9216 | `mongodb_up`, connections, operations, sizes. WiredTiger internals are dropped at scrape time (2,600 → 470 series) |
+
+The app's network policy (`allow-metrics-from-prometheus`) lets only the Prometheus pod reach these ports.
+
+## Logs
+
+Every service writes one JSON object per line: `{time, level, service, request_id, msg, …}`. Alloy reads the logs of the app namespace and `monitoring`. The Loki labels are kept few, because each label value makes a new stream: `namespace`, `app`, `container`, `level` (plus `cluster`, and `service_name`, which Loki adds). `request_id` and `pod` are stored next to each line as structured metadata, so they can be searched without being labels.
+
+In Grafana, *Explore* → Loki:
+
+```logql
+{namespace="citycare-prod", app="api-gateway"}                      # one service
+{namespace="citycare-prod", level="error"}                          # every error
+{namespace="citycare-prod"} | request_id="3f6c…"                    # one request through every service
+{app="billing-service"} | json | route="/invoices/:id" | status>=500
+```
+
+The request id comes from nginx (`$request_id`). Every service returns it as `X-Request-ID`, so the id of a failed call can be read in the browser's network tab.
+
+## Alerts
+
+`rules/` holds the rules; Alertmanager groups them by `alertname` and `job`. `critical` is sent after 10 s and repeated every hour; `warning` after 30 s, repeated every 4 hours. A `critical` alert for a job silences that job's `warning` alerts.
+
+- **DEV:** email to `ops@citycare-dev.local` in MailHog.
+- **PROD:** the SNS alert topic, the same email list as the EC2 status-check alarm and the health-alert CronJob. The subject starts with `[CityCare PROD][alertmanager]`. Alertmanager signs with role-alert, assumed with the node role through IMDSv2, so there is no AWS key in the cluster.
+
+Send a test alert (DEV), then look in MailHog:
+
+```bash
+kubectl -n monitoring port-forward svc/alertmanager 9093:9093 &
+curl -XPOST localhost:9093/api/v2/alerts -H 'Content-Type: application/json' \
+  -d '[{"labels":{"alertname":"ManualTest","severity":"warning","job":"manual"},"annotations":{"summary":"test"}}]'
+```
+
+To silence an alert during planned work: Alertmanager UI → *New silence*, or `amtool silence add alertname=ServiceDown job=billing-service --duration=1h --alertmanager.url=http://localhost:9093`. Silences are kept on an emptyDir, so a restart of the Alertmanager pod clears them.
+
+## Resources
+
+Measured on WSL k3s on 17 Dec 2026, idle, before the app services were scraped:
+
+| Pod | Memory | Request / limit |
+|---|---|---|
+| prometheus | 70 Mi | 200 / 512 Mi |
+| loki | 139 Mi | 128 / 384 Mi |
+| grafana | 165 Mi | 96 / 256 Mi |
+| alloy | 76 Mi | 64 / 192 Mi |
+| kube-state-metrics | 39 Mi | 32 / 96 Mi |
+| alertmanager | 26 Mi | 32 / 96 Mi |
+| node-exporter | 19 Mi | 24 / 64 Mi |
+| mysqld-exporter + mongodb-exporter (app namespace) | 16 Mi | 48 / 160 Mi |
+| **Total** | **≈ 550 Mi** | **624 Mi requested** |
+
+Prometheus grows with the series it holds (12,000 at idle; the six services add their request histograms). On PROD, check with `free -h` on the node, or `kubectl top pods -A`, after the deploy. If memory gets tight: cut Prometheus retention to 4 days (`--storage.tsdb.retention.time`), then drop the mysqld-exporter's `mysql_global_variables_*` series.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| A target is `down` with `context deadline exceeded` | A network policy blocks it. App namespace: the port must be in `allow-metrics-from-prometheus`. `monitoring`: in `allow-scrape-from-prometheus`. |
+| No app targets at all | The app namespace is missing, or its pods lack the `prometheus.io/*` annotations. `kubectl -n citycare-<env> get pods -o yaml \| grep prometheus.io` |
+| `mysqld-exporter`: `mysql_up 0`, log says `Access denied` | The exporter user is missing or has an old password. Run `k3s/<env>/deploy.sh`: it recreates the user from the Secret / SSM. |
+| No logs in Grafana | `kubectl -n monitoring logs deploy/alloy`. A 429 from Loki means the ingestion limit (`config/loki.yaml`). |
+| PROD alert email does not arrive | `kubectl -n monitoring logs deploy/alertmanager \| grep -i sns`. `AccessDenied` on AssumeRole: role-alert must trust the node role (Terraform `prod/iam.tf`). Check that the SNS email subscription is confirmed. |
+| Grafana shows an old dashboard | Dashboards reload from the ConfigMap within about 1 minute of `deploy.sh`. Edits made in the UI are not saved: change the JSON in `dashboards/`. |
+| `deploy.sh prod`: `grafana-admin-password is missing` | Run `infra/scripts/prod-secrets.sh` (it creates only missing parameters). |
+
+## Remove
+
+```bash
+kubectl delete namespace monitoring monitoring-host
+kubectl delete clusterrole,clusterrolebinding citycare-prometheus citycare-kube-state-metrics citycare-alloy
+```
+
+This deletes the metrics and logs history (the `local-path` volumes). The app and its exporters are not affected.

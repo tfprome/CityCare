@@ -1,0 +1,99 @@
+# Database exporters for Prometheus (namespace "monitoring", k3s/monitoring): whether MySQL and MongoDB
+# are up, connections, queries and sizes, on ports 9104 and 9216 (scrape annotations).
+# Each logs in with its own read-only monitoring user, created and kept in step by deploy.sh
+# ("Database monitoring users"): MySQL "exporter" (PROCESS, REPLICATION CLIENT, SELECT on
+# performance_schema, at most 3 connections); MongoDB "exporter" (clusterMonitor, read on local).
+# The passwords come from Secret "db-exporters" (generated once by deploy.sh).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mysqld-exporter
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: mysqld-exporter, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: mysqld-exporter }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mysqld-exporter, app.kubernetes.io/part-of: citycare, environment: dev }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9104"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: mysqld-exporter
+          image: prom/mysqld-exporter:v0.21.0
+          imagePullPolicy: IfNotPresent
+          args: [--mysqld.address=mysql:3306, --mysqld.username=exporter]
+          env:
+            - name: MYSQLD_EXPORTER_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-exporters, key: MYSQL_EXPORTER_PASSWORD } }
+          ports:
+            - { name: metrics, containerPort: 9104 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          readinessProbe:
+            tcpSocket: { port: 9104 }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 5m, memory: 24Mi }
+            limits: { cpu: 100m, memory: 64Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb-exporter
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/name: mongodb-exporter, app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: mongodb-exporter }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mongodb-exporter, app.kubernetes.io/part-of: citycare, environment: dev }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9216"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: mongodb-exporter
+          image: percona/mongodb_exporter:0.56.0
+          imagePullPolicy: IfNotPresent
+          # Server status (connections, operations, memory) and per-database sizes. No collection
+          # scans, no profiler: cheap enough for a throttled node.
+          args: [--mongodb.direct-connect, --compatible-mode, --collector.diagnosticdata, --collector.dbstats]
+          env:
+            - { name: MONGODB_URI, value: "mongodb://mongo:27017/admin" }
+            - { name: MONGODB_USER, value: exporter }
+            - name: MONGODB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-exporters, key: MONGO_EXPORTER_PASSWORD } }
+          ports:
+            - { name: metrics, containerPort: 9216 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          readinessProbe:
+            tcpSocket: { port: 9216 }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 5m, memory: 24Mi }
+            limits: { cpu: 100m, memory: 96Mi }

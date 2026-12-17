@@ -1,0 +1,82 @@
+# Alertmanager: groups the alerts from Prometheus and sends them out.
+#   DEV:  email to MailHog in citycare-dev (alertmanager/dev.yml); nothing leaves the cluster.
+#   PROD: the SNS alert topic, the same email list as the EC2 alarm and the health-alert CronJob
+#         (alertmanager/prod.yml). It signs with role-alert, assumed with the node role through IMDSv2,
+#         exactly like the health-alert CronJob: no AWS key in the cluster.
+# Config: ConfigMap "alertmanager-config", created by deploy.sh from alertmanager/<env>.yml and
+# alertmanager/citycare.tmpl. Silences and the notification log are kept on an emptyDir: a restart
+# forgets silences and may repeat a notification. Acceptable for one node; nothing else is lost.
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: alertmanager, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  selector: { app.kubernetes.io/name: alertmanager }
+  ports:
+    - { name: http, port: 9093, targetPort: 9093 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: alertmanager, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: alertmanager }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: alertmanager, app.kubernetes.io/part-of: citycare-monitoring }
+      annotations:
+        citycare/config-hash: alertmanager
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9093"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.35.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+            - --web.listen-address=:9093
+            # One replica: no gossip port.
+            - --cluster.listen-address=
+          env:
+            # Only read in PROD, by the SNS sender (instance-role credentials from IMDS).
+            - { name: AWS_REGION, value: us-east-1 }
+          ports:
+            - { name: http, containerPort: 9093 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/alertmanager, readOnly: true }
+            - { name: data, mountPath: /alertmanager }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: 9093 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /-/healthy, port: 9093 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 96Mi }
+      volumes:
+        - name: config
+          configMap: { name: alertmanager-config }
+        - name: data
+          emptyDir: { sizeLimit: 64Mi }

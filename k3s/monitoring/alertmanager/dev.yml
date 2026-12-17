@@ -1,0 +1,39 @@
+# DEV Alertmanager: every alert is an email in MailHog (citycare-dev). Open the inbox with
+#   kubectl -n citycare-dev port-forward svc/mailhog 8025:8025   -> http://localhost:8025
+# The routing tree is the same as PROD's (alertmanager/prod.yml); only the receiver differs.
+global:
+  smtp_smarthost: mailhog.citycare-dev.svc.cluster.local:1025
+  smtp_from: alertmanager@citycare-dev.local
+  smtp_require_tls: false
+
+templates:
+  - /etc/alertmanager/*.tmpl
+
+route:
+  receiver: ops
+  group_by: [alertname, job]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Something is down or the error budget burns fast: send at once, remind every hour.
+    - matchers: ['severity="critical"']
+      receiver: ops
+      group_wait: 10s
+      repeat_interval: 1h
+
+# A service that is down also fails its requests: do not send its warnings on top.
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [job]
+
+receivers:
+  - name: ops
+    email_configs:
+      - to: ops@citycare-dev.local
+        send_resolved: true
+        headers:
+          Subject: '[CityCare DEV][alertmanager] {{ template "citycare.subject" . }}'
+        text: '{{ template "citycare.text" . }}'
+        html: ''

@@ -83,3 +83,9 @@ variable "stop_cron" {
   type        = string
   default     = "cron(0 19 ? * MON-FRI *)"
 }
+
+variable "holiday_dates" {
+  description = "Holidays (YYYY-MM-DD, Asia/Dhaka): the weekday start skips these dates, so the server stays off from the evening before until 09:00 on the next working day. Past dates are ignored."
+  type        = list(string)
+  default     = ["2026-12-16", "2026-12-25"]
+}

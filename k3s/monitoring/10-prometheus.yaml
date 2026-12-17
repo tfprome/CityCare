@@ -1,0 +1,97 @@
+# Prometheus: scrapes every target every 30 s, evaluates the alert and SLO rules, sends alerts to Alertmanager.
+# Config: config/prometheus.yml (ConfigMap "prometheus-config") and rules/*.yaml (ConfigMap "prometheus-rules"),
+# both created by deploy.sh. The pod restarts when either changes (annotation citycare/config-hash).
+#
+# History: 8 days or 1 GB, whichever comes first; the SLO window is 7 days. The volume is a local-path
+# claim on the node's root disk: it survives restarts and the nightly stop, not a rebuild of the node.
+# Not reachable from outside the cluster: kubectl -n monitoring port-forward svc/prometheus 9090.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: prometheus, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: { storage: 2Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: prometheus, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  selector: { app.kubernetes.io/name: prometheus }
+  ports:
+    - { name: http, port: 9090, targetPort: 9090 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: prometheus, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  replicas: 1
+  # One volume, one writer: the old pod must stop before the new one opens the database.
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: prometheus }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: prometheus, app.kubernetes.io/part-of: citycare-monitoring }
+      annotations:
+        citycare/config-hash: prometheus
+    spec:
+      serviceAccountName: prometheus
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.17.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/config/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=8d
+            - --storage.tsdb.retention.size=1GB
+            - --web.listen-address=:9090
+          ports:
+            - { name: http, containerPort: 9090 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/prometheus/config, readOnly: true }
+            - { name: rules, mountPath: /etc/prometheus/rules, readOnly: true }
+            - { name: data, mountPath: /prometheus }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: 9090 }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /-/healthy, port: 9090 }
+            # Replaying the write-ahead log after the nightly stop takes a while on a throttled node.
+            initialDelaySeconds: 120
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 50m, memory: 200Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+      volumes:
+        - name: config
+          configMap: { name: prometheus-config }
+        - name: rules
+          configMap: { name: prometheus-rules }
+        - name: data
+          persistentVolumeClaim: { claimName: prometheus-data }

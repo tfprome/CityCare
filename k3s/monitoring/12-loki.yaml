@@ -1,0 +1,89 @@
+# Loki: stores the logs that Alloy ships, queried from Grafana. Single binary, one replica.
+# Config: config/loki.yaml (ConfigMap "loki-config", created by deploy.sh). 7 days of logs on a
+# local-path volume on the node's root disk (survives restarts and the nightly stop, not a node rebuild).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loki-data
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: loki, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: { storage: 2Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: loki, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  selector: { app.kubernetes.io/name: loki }
+  ports:
+    - { name: http, port: 3100, targetPort: 3100 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  namespace: monitoring
+  labels: { app.kubernetes.io/name: loki, app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: loki }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: loki, app.kubernetes.io/part-of: citycare-monitoring }
+      annotations:
+        citycare/config-hash: loki
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3100"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: loki
+          image: grafana/loki:3.7.11
+          imagePullPolicy: IfNotPresent
+          args: [-config.file=/etc/loki/loki.yaml, -target=all]
+          ports:
+            - { name: http, containerPort: 3100 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/loki, readOnly: true }
+            - { name: data, mountPath: /loki }
+            - { name: tmp, mountPath: /tmp }
+          readinessProbe:
+            httpGet: { path: /ready, port: 3100 }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: 3100 }
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 5
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+      volumes:
+        - name: config
+          configMap: { name: loki-config }
+        - name: data
+          persistentVolumeClaim: { claimName: loki-data }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }

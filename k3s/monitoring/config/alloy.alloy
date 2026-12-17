@@ -1,0 +1,76 @@
+// Grafana Alloy: ships the logs of every pod in the app namespace (APP_NS, filled in by deploy.sh) and in
+// "monitoring" to Loki. It reads them through the Kubernetes API (pods/log), so it needs no hostPath and
+// runs as one small Deployment; on a one-node cluster a DaemonSet would add nothing.
+//
+// Labels (indexed, keep them few): namespace, app (app.kubernetes.io/name), container, level.
+// request_id is structured metadata: not an index label, but searchable:
+//   {app="api-gateway"} | request_id="<id>"
+
+discovery.kubernetes "pods" {
+  role = "pod"
+  namespaces {
+    names = ["APP_NS", "monitoring"]
+  }
+}
+
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+
+  // Pods that are not running have no logs to follow.
+  rule {
+    source_labels = ["__meta_kubernetes_pod_phase"]
+    regex         = "Pending|Succeeded|Failed"
+    action        = "drop"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+    target_label  = "app"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label  = "container"
+  }
+}
+
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pods.output
+  forward_to = [loki.process.app.receiver]
+}
+
+// The services write one JSON object per line: {time, level, service, request_id, msg, ...}.
+// Lines that are not JSON (MySQL, RabbitMQ) pass through unchanged.
+loki.process "app" {
+  stage.json {
+    expressions = { level = "level", request_id = "request_id" }
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  stage.structured_metadata {
+    values = { request_id = "" }
+  }
+  // The pod name changes with every rollout: keep it next to the line, not in the index. The source
+  // also adds "instance" (namespace/pod:container) and "job" labels; they would split streams the same way.
+  stage.structured_metadata {
+    values = { pod = "" }
+  }
+  stage.label_drop {
+    values = ["pod", "instance", "job"]
+  }
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+  external_labels = { cluster = "citycare-ENV" }
+}

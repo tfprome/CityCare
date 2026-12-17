@@ -50,7 +50,10 @@ pipeline {
         script {
           env.SHA = sh(script: 'git rev-parse --short=12 HEAD', returnStdout: true).trim()
           env.CHANGED = readFile('reports/changed.txt').trim().replace('\n', ' ')
-          currentBuild.description = env.CHANGED ? "${env.SHA}: ${env.CHANGED}" : "${env.SHA}: nothing to release"
+          // Why the monitoring stack (k3s/monitoring) must be deployed, or empty.
+          env.MONITORING = fileExists('reports/monitoring.txt') ? readFile('reports/monitoring.txt').trim() : ''
+          def what = [env.CHANGED, env.MONITORING ? 'monitoring' : ''].findAll { it }.join(' ')
+          currentBuild.description = what ? "${env.SHA}: ${what}" : "${env.SHA}: nothing to release"
         }
       }
     }
@@ -132,12 +135,23 @@ pipeline {
       }
     }
 
+    // Monitoring stack (k3s/monitoring) in DEV: Prometheus, Alertmanager, Loki, Alloy, Grafana and the
+    // exporters' scrape setup. Its own namespace, so the app's full DEV deploy never removes it.
+    stage('Monitoring DEV') {
+      when { expression { env.MONITORING } }
+      steps {
+        withCredentials([file(credentialsId: 'k3s-dev-kubeconfig', variable: 'KUBECONFIG')]) {
+          sh 'bash k3s/monitoring/deploy.sh dev'
+        }
+      }
+    }
+
     // The only manual step (must-have 4). Abort = nothing goes to ECR or PROD.
     stage('Approve PROD') {
-      when { expression { env.CHANGED } }
+      when { expression { env.CHANGED || env.MONITORING } }
       steps {
         timeout(time: 8, unit: 'HOURS') {
-          input message: "Release ${env.SHA} to PROD?\nServices: ${env.CHANGED}\nDEV is running it and passed the smoke test.",
+          input message: "Release ${env.SHA} to PROD?\nServices: ${env.CHANGED ?: 'none'}\nMonitoring: ${env.MONITORING ?: 'unchanged'}\nDEV is running it and passed its checks.",
                 ok: 'Release to PROD'
         }
       }
@@ -169,6 +183,16 @@ pipeline {
         }
       }
     }
+
+    // After the app, so the exporters and network policies it ships are already in place.
+    stage('Monitoring PROD') {
+      when { expression { env.MONITORING } }
+      steps {
+        withCredentials([usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+          sh 'bash k3s/monitoring/deploy.sh prod'
+        }
+      }
+    }
   }
 
   post {
@@ -177,7 +201,7 @@ pipeline {
       sh 'docker image prune -f >/dev/null 2>&1 || true'
     }
     success {
-      echo "Released ${env.SHA} (${env.CHANGED ?: 'no service changes'})"
+      echo "Released ${env.SHA} (${env.CHANGED ?: 'no service changes'}${env.MONITORING ? '; monitoring' : ''})"
     }
   }
 }

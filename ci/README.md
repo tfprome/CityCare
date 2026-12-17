@@ -25,8 +25,9 @@ The Jenkinsfile only sets the order of the stages. Each step is a script in `ci/
 | 8 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
 | 9 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
 | 10 | Deploy PROD | `deploy-prod.sh` | Runs `k3s/prod/deploy.sh --tag <sha> --only <services>`, then the same smoke test through the SSM tunnel. A failure puts the earlier images back. | 4 |
+| 7b, 11 | Monitoring DEV, Monitoring PROD | `k3s/monitoring/deploy.sh dev\|prod` | Only when `changed-services.sh` writes `reports/monitoring.txt`: a file under `k3s/monitoring` changed (not README), the `monitoring` namespace is missing in DEV, or there is no base. DEV runs before the approval, PROD after it (and after Deploy PROD). See `k3s/monitoring/README.md`. | 5 |
 
-When no service changed (docs, Terraform, `k3s/`, `ci/`), only stages 1–2 run. The build is still green: there is nothing to release.
+When no service changed (docs, Terraform, `k3s/`, `ci/`), only stages 1–2 run, plus the monitoring stages and the approval when `k3s/monitoring` changed. The build is still green: there is nothing to release.
 
 Reports (`reports/`) are archived on each build page: `changed.txt`, `gitleaks.json`, `test/<svc>/` (lint output, `junit.xml`; the test results also show on the build page), `trivy-<svc>.txt`, `smoke-dev.txt`, `smoke-prod.txt`, `ecr-digests.txt`, and the earlier and new images.
 

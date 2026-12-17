@@ -1,0 +1,86 @@
+# Network rules for the monitoring namespace, like the app namespace: no pod accepts traffic unless a rule
+# below opens the path. kubectl port-forward (how people reach Grafana, Prometheus and Alertmanager) enters
+# the pod from inside and is not affected. node-exporter uses the host network and is not covered here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: monitoring
+  labels: { app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# Prometheus scrapes the metrics port of every component here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-scrape-from-prometheus
+  namespace: monitoring
+  labels: { app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [alertmanager, loki, alloy, grafana, kube-state-metrics]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app.kubernetes.io/name: prometheus } }
+      ports:
+        - { protocol: TCP, port: 9093 }
+        - { protocol: TCP, port: 3100 }
+        - { protocol: TCP, port: 12345 }
+        - { protocol: TCP, port: 3000 }
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-from-grafana
+  namespace: monitoring
+  labels: { app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: prometheus }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app.kubernetes.io/name: grafana } }
+      ports:
+        - { protocol: TCP, port: 9090 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-alertmanager
+  namespace: monitoring
+  labels: { app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: alertmanager }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app.kubernetes.io/name: prometheus } }
+        - podSelector: { matchLabels: { app.kubernetes.io/name: grafana } }
+      ports:
+        - { protocol: TCP, port: 9093 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-loki
+  namespace: monitoring
+  labels: { app.kubernetes.io/part-of: citycare-monitoring }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: loki }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app.kubernetes.io/name: alloy } }
+        - podSelector: { matchLabels: { app.kubernetes.io/name: grafana } }
+      ports:
+        - { protocol: TCP, port: 3100 }

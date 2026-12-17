@@ -1,0 +1,101 @@
+# Prometheus configuration. deploy.sh fills in APP_NS (citycare-dev | citycare-prod) and ENV (dev | prod),
+# then stores it in ConfigMap "prometheus-config" next to the rule files (rules/*.yaml).
+global:
+  # 30 s, not 15 s: the PROD node is a burstable t3a.medium and scraping costs CPU credits.
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+  external_labels:
+    cluster: citycare-ENV
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
+rule_files:
+  - /etc/prometheus/rules/*.yaml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+        labels: { namespace: monitoring }
+
+  # Every pod that asks to be scraped with annotations:
+  #   prometheus.io/scrape: "true", prometheus.io/port: "<port>", prometheus.io/path: /metrics
+  # In the app namespace that is the 6 services, RabbitMQ and the 2 database exporters; here the
+  # monitoring components and node-exporter (monitoring-host); in kube-system Traefik (set by k3s).
+  # The job label is the app's name (app.kubernetes.io/name, else k8s-app), so up{job="billing-service"}.
+  - job_name: pods
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [APP_NS, monitoring, monitoring-host, kube-system]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        regex: "true"
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_phase]
+        regex: Pending|Succeeded|Failed
+        action: drop
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        regex: (.+);(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_label_k8s_app]
+        regex: (.+)
+        target_label: job
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        regex: (.+)
+        target_label: job
+    metric_relabel_configs:
+      # mongodb-exporter sends ~2,600 series per scrape, mostly WiredTiger and command internals.
+      # Keeping the summary ones (up, connections, operations, memory, dbstats) leaves ~470.
+      - source_labels: [__name__]
+        regex: mongodb_(ss_wt|ss_metrics|sys|ss_tcmalloc|mongod_wiredtiger|ss_electionMetrics|ss_logicalSessionRecordCache|ss_index|ss_security|ss_locks)_.*
+        action: drop
+
+  # kube-state-metrics reports about other objects: its own namespace/pod labels must win over the
+  # target's (honor_labels), so it is a job of its own and is not annotated for the "pods" job.
+  - job_name: kube-state-metrics
+    honor_labels: true
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [monitoring]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_name]
+        regex: kube-state-metrics;http-metrics
+        action: keep
+
+  # Container CPU and memory per pod, from the kubelet's cAdvisor endpoint on each node (port 10250).
+  # TLS is verified: k3s signs the kubelet's certificate (SAN: node name and IP) with the same CA the
+  # pod gets in its ServiceAccount. The kubelet checks the token (RBAC nodes/metrics).
+  # Only the series the dashboards and alerts use are kept.
+  - job_name: kubelet-cadvisor
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    authorization:
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_node_name]
+        target_label: node
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: container_(cpu_usage_seconds_total|cpu_cfs_periods_total|cpu_cfs_throttled_periods_total|memory_working_set_bytes|network_receive_bytes_total|network_transmit_bytes_total)
+        action: keep
+      - source_labels: [namespace]
+        regex: APP_NS|monitoring|kube-system
+        action: keep

@@ -63,8 +63,8 @@ pull() {
 }
 
 to_import=()
-mapfile -t INFRA_IMAGES < <(sed -nE 's/^[[:space:]]*image:[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' 1[0-3]-*.yaml | sort -u)
-((${#INFRA_IMAGES[@]})) || die "no images found in 10-13*.yaml"
+mapfile -t INFRA_IMAGES < <(sed -nE 's/^[[:space:]]*image:[[:space:]]*([^[:space:]]+)[[:space:]]*$/\1/p' 1[0-4]-*.yaml | sort -u)
+((${#INFRA_IMAGES[@]})) || die "no images found in 10-14*.yaml"
 for img in "${INFRA_IMAGES[@]}"; do
   if in_k3s "$img"; then echo "ok      $img"; continue; fi
   docker image inspect "$img" >/dev/null 2>&1 || pull "$img"
@@ -130,6 +130,10 @@ fi
 if secret_exists app-shared && ! $ROTATE; then echo "keep    app-shared"; else
   printf '%s\n' "JWT_SECRET=$(rand 32)" "INTERNAL_API_KEY=$(rand 32)" | put_secret app-shared
 fi
+# Read-only monitoring users for the database exporters (14-db-exporters.yaml).
+if secret_exists db-exporters; then echo "keep    db-exporters"; else
+  printf '%s\n' "MYSQL_EXPORTER_PASSWORD=$(rand 24)" "MONGO_EXPORTER_PASSWORD=$(rand 24)" | put_secret db-exporters
+fi
 
 # Per-service secrets: built from the root secrets above, so they always match. Each service
 # gets only its own database user and the broker URL.
@@ -149,6 +153,29 @@ step "Databases, broker and mail catcher"
 apply 10-mongo.yaml 11-mysql.yaml 12-rabbitmq.yaml 13-mailhog.yaml
 for sts in mongo mysql rabbitmq; do kubectl -n "$NS" rollout status "statefulset/$sts" --timeout=300s; done
 kubectl -n "$NS" rollout status deployment/mailhog --timeout=120s
+
+# The database init scripts run only on an empty volume, so the exporters' users are made here, on every
+# run: created if missing, password and rights reset to match Secret db-exporters. The new password goes
+# in on stdin; the root password is read inside the container from its own environment.
+step "Database monitoring users and exporters"
+printf '%s\n' \
+  "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '$(secret_key db-exporters MYSQL_EXPORTER_PASSWORD)' WITH MAX_USER_CONNECTIONS 3;" \
+  "ALTER USER 'exporter'@'%' IDENTIFIED BY '$(secret_key db-exporters MYSQL_EXPORTER_PASSWORD)' WITH MAX_USER_CONNECTIONS 3;" \
+  "GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'exporter'@'%';" \
+  "GRANT SELECT ON performance_schema.* TO 'exporter'@'%';" \
+  | kubectl -n "$NS" exec -i mysql-0 -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 --protocol=TCP' \
+  || die "could not create the MySQL exporter user"
+echo "mysql   exporter user ok"
+printf '%s\n' \
+  "const pwd = '$(secret_key db-exporters MONGO_EXPORTER_PASSWORD)';" \
+  "const admin = connect('mongodb://127.0.0.1:27017/admin');" \
+  "admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD);" \
+  "const roles = [{ role: 'clusterMonitor', db: 'admin' }, { role: 'read', db: 'local' }];" \
+  "if (admin.getUser('exporter')) admin.updateUser('exporter', { pwd, roles }); else admin.createUser({ user: 'exporter', pwd, roles });" \
+  | kubectl -n "$NS" exec -i mongo-0 -c mongo -- mongosh --quiet --nodb --norc --file /dev/stdin \
+  || die "could not create the MongoDB exporter user"
+echo "mongo   exporter user ok"
+apply 14-db-exporters.yaml
 
 # ---------------------------------------------------------------- 6. applications
 step "Applications, ingress and network policies"
@@ -181,4 +208,5 @@ CityCare DEV is up:  http://$node_ip   (the WSL IP; it changes when WSL restarts
 API health:          curl -s http://$node_ip/api/health
 Mail inbox:          kubectl -n $NS port-forward svc/mailhog 8025:8025     -> http://localhost:8025
 RabbitMQ UI:         kubectl -n $NS port-forward svc/rabbitmq 15672:15672  -> http://localhost:15672
+Monitoring:          k3s/monitoring/deploy.sh dev (once; it is not part of the app deploy)
 EOF

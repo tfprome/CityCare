@@ -1,0 +1,19 @@
+{{/* Shared by the DEV email and the PROD SNS message. Plain text: SNS email has no HTML. */}}
+
+{{ define "citycare.subject" -}}
+{{ .Status | toUpper }}{{ if eq .Status "firing" }} ({{ .Alerts.Firing | len }}){{ end }}: {{ .CommonLabels.alertname }}{{ if .CommonLabels.job }} - {{ .CommonLabels.job }}{{ end }}
+{{- end }}
+
+{{ define "citycare.text" -}}
+{{ len .Alerts.Firing }} firing, {{ len .Alerts.Resolved }} resolved. Times are UTC.
+{{ range .Alerts }}
+[{{ .Status | toUpper }}] {{ .Labels.alertname }}{{ if .Labels.job }} - {{ .Labels.job }}{{ end }} ({{ .Labels.severity }})
+  {{ .Annotations.summary }}
+{{- if .Annotations.description }}
+  {{ .Annotations.description }}{{ end }}
+  Started: {{ .StartsAt.UTC.Format "2006-01-02 15:04:05" }}{{ if eq .Status "resolved" }}, resolved: {{ .EndsAt.UTC.Format "2006-01-02 15:04:05" }}{{ end }}
+{{- if .Annotations.runbook }}
+  Runbook: {{ .Annotations.runbook }}{{ end }}
+{{ end }}
+Silence or look closer: kubectl -n monitoring port-forward svc/alertmanager 9093, then http://localhost:9093
+{{- end }}

@@ -11,7 +11,7 @@ The files mirror `k3s/dev` one for one. The differences are listed in [DEV vs PR
 Do these once, in order (details in `infra/terraform/README.md`):
 
 1. `infra/terraform/bootstrap` and `infra/terraform/persistent`: `terraform apply`. This creates the ECR repos, the data volume and the SNS topic.
-2. `infra/scripts/prod-secrets.sh`: creates the 10 SecureStrings under `/trainee-30256/citycare/`.
+2. `infra/scripts/prod-secrets.sh`: creates the 13 SecureStrings under `/trainee-30256/citycare/`. Run it again after an upgrade: it adds only the missing ones (17 Dec: the two exporter passwords and the Grafana password).
 3. `infra/terraform/prod`: `terraform apply`. `user_data` installs k3s and mounts the data volume.
 4. Push the images to ECR with one commit SHA as the tag. Jenkins does this after approval. By hand:
    ```bash
@@ -83,6 +83,7 @@ The kubeconfig is the k3s admin credential. The trainee IAM user may not use SSM
 | `11-mysql.yaml` | MySQL 8.4 (StatefulSet). Its init script creates one database and one user per service. |
 | `12-rabbitmq.yaml` | RabbitMQ 3.13 (StatefulSet). |
 | `13-mailhog.yaml` | MailHog: the mail sink (see [Known issues](#known-issues)). |
+| `14-db-exporters.yaml` | mysqld-exporter and mongodb-exporter for Prometheus (`k3s/monitoring`). `deploy.sh` creates or updates their read-only `exporter` users on every run. |
 | `20`–`24-*.yaml` | The five business services. Each file holds a ConfigMap, a Deployment and a Service. |
 | `30-api-gateway.yaml` | API gateway. It has no secrets. |
 | `31-frontend.yaml` | nginx serving the React app. It also proxies `/api/` to the gateway. |
@@ -107,7 +108,7 @@ Images appear in the manifests as `citycare-prod/<app>`. `deploy.sh` replaces th
 
 ## How secrets work
 
-`deploy.sh` reads these SSM parameters (all `SecureString`, under `/trainee-30256/citycare/`): `mongo-root-password`, `auth-db-password`, `patient-db-password`, `notification-db-password`, `mysql-root-password`, `appointment-db-password`, `billing-db-password`, `rabbitmq-password`, `jwt-secret` and `internal-api-key`. It writes them into the same Secrets as DEV: `mongo-admin`, `mysql-admin`, `rabbitmq`, `app-shared`, and one Secret per service with only that service's own DB user and the broker URL.
+`deploy.sh` reads these SSM parameters (all `SecureString`, under `/trainee-30256/citycare/`): `mongo-root-password`, `auth-db-password`, `patient-db-password`, `notification-db-password`, `mysql-root-password`, `appointment-db-password`, `billing-db-password`, `rabbitmq-password`, `jwt-secret`, `internal-api-key`, `mysql-exporter-password` and `mongo-exporter-password`. It writes them into the same Secrets as DEV: `mongo-admin`, `mysql-admin`, `rabbitmq`, `app-shared`, `db-exporters`, and one Secret per service with only that service's own DB user and the broker URL. `grafana-admin-password` is read by `k3s/monitoring/deploy.sh prod`.
 
 - Values only live in shell variables and pipes. They are never printed, never put on a command line and never written to disk.
 - SSM is the source of truth, so the Secrets are rebuilt on every run. A missing parameter stops the deploy.

@@ -16,12 +16,19 @@
 #   - a k3s/dev manifest or script (*.yaml, *.sh) changed since the base (not README edits)
 #   - there is no base (first build, or the base is not in this clone)
 # A normal commit (DEV complete, k3s/dev unchanged) only releases the changed services.
+#
+# Monitoring stack (k3s/monitoring, its own namespace): reports/monitoring.txt gets the reason to deploy
+# it, and then the "Monitoring DEV" and (after approval) "Monitoring PROD" stages run k3s/monitoring/deploy.sh:
+#   - a file under k3s/monitoring changed since the base (not README edits)
+#   - the monitoring namespace does not exist in DEV: checked when KUBECONFIG is set
+#   - there is no base (first build, or the base is not in this clone)
 source "$(dirname "$0")/lib.sh"
 
 BASE=${1:-${GIT_PREVIOUS_SUCCESSFUL_COMMIT:-}}
 OUT="$REPORTS/changed.txt"
 FULL="$REPORTS/dev-full.txt"
-rm -f "$FULL"
+MON="$REPORTS/monitoring.txt"
+rm -f "$FULL" "$MON"
 
 if [[ ${BUILD_ALL:-false} == true ]]; then
   reason="BUILD_ALL is set"
@@ -56,6 +63,22 @@ if [[ -n $full ]]; then
   echo "$full" > "$FULL"
   reason="$full: full DEV deploy"
   printf '%s\n' "${APPS[@]}" > "$OUT"
+fi
+
+# Does the monitoring stack need a deploy?
+mon=""
+if [[ -n ${KUBECONFIG:-} ]] && command -v kubectl >/dev/null && ! kubectl get namespace monitoring >/dev/null 2>&1; then
+  mon="the monitoring namespace does not exist in DEV"
+elif [[ -n $BASE ]] && git -C "$REPO_ROOT" cat-file -e "$BASE^{commit}" 2>/dev/null; then
+  # awk reads all of its input: grep -q in a pipe can end early and fail the pipe (pipefail).
+  awk '/^k3s\/monitoring\// && !/\.md$/ { hit = 1 } END { exit !hit }' \
+      < <(git -C "$REPO_ROOT" diff --name-only "$BASE" HEAD) && mon="k3s/monitoring changed"
+else
+  mon="no base to compare with"
+fi
+if [[ -n $mon ]]; then
+  echo "$mon" > "$MON"
+  echo "Monitoring stack: deploy ($mon)"
 fi
 
 echo "Services to release ($reason), commit $SHA:"
