@@ -87,6 +87,20 @@ What the app namespace exposes:
 
 The app's network policy (`allow-metrics-from-prometheus`) lets only the Prometheus pod reach these ports.
 
+## Dashboards
+
+In Grafana, folder **CityCare**. Each dashboard has a *Namespace* picker (`citycare-dev` or `citycare-prod`), so the same JSON works in DEV and PROD.
+
+| Dashboard | Answers | Main panels |
+|---|---|---|
+| **CityCare · Overview** (`citycare-overview`) | Is everything healthy right now? | Firing alerts; one table row per service (up, replicas, requests/s, 5xx %, p95, restarts in 1 h) with links to the service dashboard; RabbitMQ, MySQL, MongoDB, node memory and disk |
+| **CityCare · Service** (`citycare-service`) | What is wrong with this one service? | Pick the service. Requests by route and status, error ratio, latency p50/p95/p99 and the share under 0.5 s (SLO); replicas and HPA, restarts and the last termination reason (OOMKilled), CPU/memory against limits, throttling; RabbitMQ events published and consumed; event-loop lag; log lines by level and the logs, with a search box |
+| **CityCare · Data & platform** (`citycare-platform`) | Are the data stores, the node and the monitoring stack OK? | RabbitMQ queue depth and message rates; MySQL and MongoDB up, connections, queries; StatefulSets; node CPU, memory, disks (`/`, `/var/lib/citycare-data`), network; memory of the monitoring pods against the ARD-010 budget |
+
+The service panels are empty until the services are deployed and serving traffic. RabbitMQ exposes queue depth only as a total over all queues; the per-service view is the services' own `events_published_total` / `events_consumed_total`.
+
+To change a dashboard, edit its JSON in `dashboards/` and run `deploy.sh`; Grafana reloads it within about a minute. To start from the UI: change the panel there, then *Share → Export → Save to file*, and replace the JSON in `dashboards/`, keeping its `uid`.
+
 ## Logs
 
 Every service writes one JSON object per line: `{time, level, service, request_id, msg, …}`. Alloy reads the logs of the app namespace and `monitoring`. The Loki labels are kept few, because each label value makes a new stream: `namespace`, `app`, `container`, `level` (plus `cluster`, and `service_name`, which Loki adds). `request_id` and `pod` are stored next to each line as structured metadata, so they can be searched without being labels.
