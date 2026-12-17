@@ -1,16 +1,19 @@
 // The gateway: routing table, path rewrite, aggregated health, and what it must never expose.
+process.env.LOG_LEVEL = 'error'; // keep the access lines out of the test output
 // The five services are replaced by tiny fake HTTP servers on random local ports.
 const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const { register } = require('../src/lib/metrics');
 
 const NAMES = ['auth', 'patient', 'appointment', 'billing', 'notification'];
-const fakes = {};   // name -> { server, hits: [url], healthy }
+const fakes = {};   // name -> { server, hits: [url], requestIds: [x-request-id], healthy }
 
 function startFake(name) {
-  const fake = { hits: [], healthy: true };
+  const fake = { hits: [], requestIds: [], healthy: true };
   fake.server = http.createServer((req, res) => {
     fake.hits.push(req.url);
+    fake.requestIds.push(req.headers['x-request-id']);
     res.setHeader('content-type', 'application/json');
     if (req.url === '/health') {
       res.statusCode = fake.healthy ? 200 : 503;
@@ -78,6 +81,38 @@ describe('api-gateway', () => {
     for (const n of NAMES) {
       assert.ok(!fakes[n].hits.some((u) => u.startsWith('/internal')), `${n} got an /internal request`);
     }
+  });
+
+  test('request id: made at the gateway when missing, passed to the service, returned to the caller', async () => {
+    const res = await fetch(`${base}/api/patients/me`);
+    const id = res.headers.get('x-request-id');
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.equal(fakes.patient.requestIds.at(-1), id);
+  });
+
+  test('request id: the one from nginx is kept end to end', async () => {
+    const res = await fetch(`${base}/api/invoices/summary`, { headers: { 'x-request-id': 'nginx-42' } });
+    assert.equal(res.headers.get('x-request-id'), 'nginx-42');
+    assert.equal(fakes.billing.requestIds.at(-1), 'nginx-42');
+  });
+
+  test('/metrics: proxied requests are labelled by route prefix, not by URL', async () => {
+    await (await fetch(`${base}/api/appointments/123`)).text();
+    await (await fetch(`${base}/api/appointments/mine`)).text();
+    // The counter goes up on the server's 'finish' event, which for a proxied response can come
+    // just after the client has read the body: wait up to 1 s for it.
+    let routes = new Set();
+    for (let i = 0; i < 20 && !routes.has('/api/appointments'); i++) {
+      const metric = (await register.getMetricsAsJSON()).find((m) => m.name === 'http_requests_total');
+      routes = new Set((metric?.values || []).map((v) => v.labels.route));
+      if (!routes.has('/api/appointments')) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(routes.has('/api/appointments'), [...routes].join(', '));
+    assert.ok(![...routes].some((r) => r.includes('123')), [...routes].join(', '));
+    const text = await (await fetch(`${base}/metrics`)).text();
+    const line = text.split('\n').find((l) => l.startsWith('http_requests_total{') && l.includes('route="/api/appointments"'));
+    assert.ok(line, 'no http_requests_total series for /api/appointments');
+    assert.match(line, /service="api-gateway"/);
   });
 
   test('/api/health: every service up -> 200 ok', async () => {

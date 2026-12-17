@@ -201,3 +201,34 @@ spec:
         - podSelector: { matchLabels: { app.kubernetes.io/name: notification-service } }
       ports:
         - { protocol: TCP, port: 1025 }
+---
+# Prometheus (namespace "monitoring", k3s/monitoring) scrapes /metrics on the service ports and
+# RabbitMQ's metrics port (15692). It can reach these ports and nothing else in this namespace; the
+# /internal endpoints on the same ports still need the internal key.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-metrics-from-prometheus
+  namespace: citycare-dev
+  labels: { app.kubernetes.io/part-of: citycare, environment: dev }
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [auth-service, patient-service, appointment-service, billing-service, notification-service, api-gateway, rabbitmq]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: monitoring }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: prometheus }
+      ports:
+        - { protocol: TCP, port: 4001 }
+        - { protocol: TCP, port: 4002 }
+        - { protocol: TCP, port: 4003 }
+        - { protocol: TCP, port: 4004 }
+        - { protocol: TCP, port: 5000 }
+        - { protocol: TCP, port: 8000 }
+        - { protocol: TCP, port: 15692 }

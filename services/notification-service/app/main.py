@@ -10,12 +10,14 @@ import jwt
 from bson import ObjectId
 from bson.errors import InvalidId
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from . import config, store, workers
+from .logger import setup_logging
+from .metrics import RequestMiddleware, metrics_response
 from .workers import run_consumer, run_reminders
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+setup_logging()
 log = logging.getLogger("notification-service")
 
 
@@ -43,6 +45,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Notification Service", version="1.0.0", lifespan=lifespan)
+# Request id, metrics and the access line for every request (app/metrics.py).
+app.add_middleware(RequestMiddleware)
 
 
 def current_user(authorization: str = Header(default="")) -> dict:
@@ -66,6 +70,13 @@ def _oid(value: str) -> ObjectId:
 def live():
     """Liveness: the process is up and answering. No dependency checks."""
     return {"service": "notification-service", "status": "ok"}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    """Prometheus metrics, scraped from inside the cluster (the gateway never forwards /metrics)."""
+    body, content_type = metrics_response()
+    return Response(body, media_type=content_type)
 
 
 @app.get("/health")

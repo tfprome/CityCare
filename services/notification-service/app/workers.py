@@ -5,6 +5,7 @@
 import json
 import logging
 import threading
+import uuid
 
 import httpx
 import pika
@@ -12,6 +13,8 @@ from pika.exceptions import AMQPError
 
 from . import config
 from .handlers import HANDLERS, send_reminder
+from .logger import accept_id, request_id_var
+from .metrics import count_event
 
 log = logging.getLogger("workers")
 
@@ -34,23 +37,12 @@ def run_consumer(stop: threading.Event) -> None:
             rabbitmq_connected.set()
             log.info("consuming %s", config.QUEUE)
 
-            for method, _props, body in channel.consume(config.QUEUE, inactivity_timeout=1):
+            for method, props, body in channel.consume(config.QUEUE, inactivity_timeout=1):
                 if stop.is_set():
                     break
                 if method is None:
                     continue
-                key = method.routing_key
-                try:
-                    envelope = json.loads(body)
-                    handler = HANDLERS.get(key)
-                    if handler:
-                        log.info("<- %s", key)
-                        handler(envelope["data"])
-                    channel.basic_ack(method.delivery_tag)
-                except Exception:
-                    log.exception("handler failed for %s", key)
-                    # retry once, then drop
-                    channel.basic_nack(method.delivery_tag, requeue=not method.redelivered)
+                handle_message(channel, method, props, body)
         except AMQPError as exc:
             log.warning("RabbitMQ unavailable (%s), retrying in 3s", exc.__class__.__name__)
             stop.wait(3)
@@ -63,11 +55,36 @@ def run_consumer(stop: threading.Event) -> None:
                     pass
 
 
+def handle_message(channel, method, props, body) -> None:
+    """Handles one event under the publisher's request id (a new one if it sent none)."""
+    key = method.routing_key
+    token = request_id_var.set(accept_id((props.headers or {}).get("x-request-id")))
+    try:
+        envelope = json.loads(body)
+        handler = HANDLERS.get(key)
+        if handler:
+            log.info("<- %s", key, extra={"routing_key": key})
+            handler(envelope["data"])
+        channel.basic_ack(method.delivery_tag)
+        count_event(key, "ok" if handler else "ignored")
+    except Exception:
+        # retry once, then drop
+        retry = not method.redelivered
+        log.exception("handler failed for %s", key, extra={"routing_key": key, "retry": retry})
+        channel.basic_nack(method.delivery_tag, requeue=retry)
+        count_event(key, "retry" if retry else "dropped")
+    finally:
+        request_id_var.reset(token)
+
+
 def run_reminders(stop: threading.Event) -> None:
     url = f"{config.APPOINTMENT_SERVICE_URL}/internal/appointments/upcoming"
-    headers = {"x-internal-key": config.INTERNAL_API_KEY}
     stop.wait(10)  # give other services time to boot
     while not stop.is_set():
+        # Each run has its own request id, sent to appointment-service, so both sides log the same id.
+        run_id = f"reminders-{uuid.uuid4()}"
+        token = request_id_var.set(run_id)
+        headers = {"x-internal-key": config.INTERNAL_API_KEY, "x-request-id": run_id}
         try:
             # Direct call: Python service -> Node appointment-service.
             resp = httpx.get(url, params={"hours": config.REMINDER_HOURS}, headers=headers, timeout=10)
@@ -77,4 +94,6 @@ def run_reminders(stop: threading.Event) -> None:
                 log.info("reminder job: sent %d reminder(s)", sent)
         except Exception as exc:
             log.warning("reminder job failed: %s", exc)
+        finally:
+            request_id_var.reset(token)
         stop.wait(config.REMINDER_INTERVAL_SECONDS)

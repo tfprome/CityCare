@@ -3,6 +3,7 @@ const { pool } = require('../db');
 const events = require('../lib/events');
 const { authenticate, authorize } = require('../lib/auth');
 const { asyncHandler, httpError, callService } = require('../lib/http');
+const { log } = require('../lib/logger');
 const t = require('../time');
 
 const SELECT = `
@@ -249,7 +250,7 @@ router.patch(
         },
       });
     } catch (err) {
-      console.error(err.message);
+      log.error(`[appointments] saving the medical record failed: ${err.message}`, { appointment_id: a.id });
       throw httpError(502, 'Could not save the medical record. Please try again.');
     }
 

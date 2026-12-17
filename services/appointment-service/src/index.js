@@ -1,10 +1,11 @@
 const express = require('express');
-const morgan = require('morgan');
 const db = require('./db');
 const events = require('./lib/events');
 const { errorHandler } = require('./lib/http');
 const { healthRoutes } = require('./lib/health');
 const { onShutdown, closeServer } = require('./lib/shutdown');
+const { log, requestContext } = require('./lib/logger');
+const { httpMetrics, metricsHandler } = require('./lib/metrics');
 const doctors = require('./doctors');
 
 const PORT = process.env.PORT || 4003;
@@ -15,8 +16,13 @@ async function main() {
   await events.subscribe('appointment-service.users', ['user.registered', 'user.status_changed'], doctors.onUserEvent);
 
   const app = express();
+  app.disable('x-powered-by');
+  // Request id and access log first, then metrics. /metrics is scraped by Prometheus from inside
+  // the cluster.
+  app.use(requestContext);
+  app.use(httpMetrics());
   app.use(express.json());
-  app.use(morgan('dev'));
+  app.get('/metrics', metricsHandler);
 
   app.use(
     healthRoutes('appointment-service', {
@@ -29,7 +35,7 @@ async function main() {
   app.use('/internal', require('./routes/internal'));
   app.use(errorHandler);
 
-  const server = app.listen(PORT, () => console.log(`[appointments] listening on ${PORT}`));
+  const server = app.listen(PORT, () => log.info(`[appointments] listening on ${PORT}`));
 
   // SIGTERM: stop taking requests, then close the broker and the database, in that order.
   onShutdown('appointments', [
@@ -46,6 +52,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[appointments] failed to start', err);
+  log.error('[appointments] failed to start', err);
   process.exit(1);
 });

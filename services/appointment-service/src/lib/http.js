@@ -1,8 +1,15 @@
-// Direct service-to-service HTTP calls, authenticated with the shared internal key.
+const { log, currentRequestId } = require('./logger');
+
+// Direct service-to-service HTTP calls, authenticated with the shared internal key. The current
+// request id is passed on, so the called service logs under the same id.
 async function callService(url, { method = 'GET', body, timeoutMs = 5000 } = {}) {
   const res = await fetch(url, {
     method,
-    headers: { 'content-type': 'application/json', 'x-internal-key': process.env.INTERNAL_API_KEY },
+    headers: {
+      'content-type': 'application/json',
+      'x-internal-key': process.env.INTERNAL_API_KEY,
+      ...(currentRequestId() && { 'x-request-id': currentRequestId() }),
+    },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -21,7 +28,7 @@ const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, ne
 
 function errorHandler(err, req, res, _next) {
   const status = err.status && err.status < 600 ? err.status : 500;
-  if (status >= 500) console.error(err);
+  if (status >= 500) log.error(err, { method: req.method, route: req.routeTemplate });
   res.status(status).json({ error: err.expose || status < 500 ? err.message : 'Internal server error' });
 }
 

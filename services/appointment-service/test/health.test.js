@@ -1,12 +1,13 @@
 // lib/health.js: the /live and /health endpoints used by the Kubernetes probes and monitoring.
 const { test, describe, after, mock } = require('node:test');
 const assert = require('node:assert/strict');
+const { log } = require('../src/lib/logger');
 
 const { healthRoutes } = require('../src/lib/health');
 const { serve } = require('./helpers');
 
 describe('lib/health', () => {
-  mock.method(console, 'error', () => {}); // failed checks are logged
+  mock.method(log, 'error', () => {}); // failed checks are logged
   const servers = [];
   const start = async (checks) => {
     const s = await serve((app) => app.use(healthRoutes('test-service', checks)));

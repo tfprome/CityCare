@@ -1,6 +1,7 @@
 // lib/http.js: service-to-service calls and the shared error handling.
 const { test, describe, before, after, mock } = require('node:test');
 const assert = require('node:assert/strict');
+const { log } = require('../src/lib/logger');
 
 process.env.INTERNAL_API_KEY = 'test-internal-key';
 const { callService, asyncHandler, errorHandler, httpError } = require('../src/lib/http');
@@ -48,7 +49,7 @@ describe('lib/http: errors', () => {
   let srv;
   before(async () => {
     // errorHandler logs 5xx errors; keep the test output clean.
-    mock.method(console, 'error', () => {});
+    mock.method(log, 'error', () => {});
     srv = await serve((app) => {
       app.get('/expose', asyncHandler(async () => { throw httpError(409, 'Slot already booked'); }));
       app.get('/crash', asyncHandler(async () => { throw new Error('db password is wrong'); }));
