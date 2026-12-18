@@ -137,9 +137,11 @@ pipeline {
 
     // Monitoring stack (k3s/monitoring) in DEV: Prometheus, Alertmanager, Loki, Alloy, Grafana and the
     // exporters' scrape setup. Its own namespace, so the app's full DEV deploy never removes it.
+    // The alert and SLO rules are checked and unit-tested first (promtool): a broken rule stops here.
     stage('Monitoring DEV') {
       when { expression { env.MONITORING } }
       steps {
+        sh 'bash ci/scripts/check-monitoring.sh'
         withCredentials([file(credentialsId: 'k3s-dev-kubeconfig', variable: 'KUBECONFIG')]) {
           sh 'bash k3s/monitoring/deploy.sh dev'
         }

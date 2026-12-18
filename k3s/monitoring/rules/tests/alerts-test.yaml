@@ -1,0 +1,204 @@
+# Unit tests for ../alerts.yaml: promtool test rules (ci/scripts/check-monitoring.sh runs them).
+# Times start at 0; one sample every 30 s. "1x4 0x10" = 1 for five samples (0-2 min), then 0.
+# The expected annotations are checked too, so a broken message template fails here.
+rule_files: [../alerts.yaml]
+evaluation_interval: 30s
+
+tests:
+  # A service scaled to 0 (the CP3 "kill a service" check): pending at 2.5 min, firing 1 minute later.
+  # The node booted an hour before the test, so the boot guard does not apply.
+  - name: ServiceDown fires when a service has no available replica
+    interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="citycare-dev", deployment="billing-service", job="kube-state-metrics"}'
+        values: '1x4 0x10'
+      - series: 'node_boot_time_seconds{job="node-exporter"}'
+        values: '-3600+0x14'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: citycare-dev, deployment: billing-service, job: billing-service }
+            exp_annotations:
+              summary: "billing-service is down: no replica is available in citycare-dev"
+              description: "The Deployment has 0 available replicas (scaled to 0, or no pod passes its readiness probe)."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  - name: ServiceDown waits 10 minutes after the node boots (nightly stop)
+    interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="citycare-prod", deployment="api-gateway", job="kube-state-metrics"}'
+        values: '0x30'
+      - series: 'node_boot_time_seconds{job="node-exporter"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: citycare-prod, deployment: api-gateway, job: api-gateway }
+            exp_annotations:
+              summary: "api-gateway is down: no replica is available in citycare-prod"
+              description: "The Deployment has 0 available replicas (scaled to 0, or no pod passes its readiness probe)."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  - name: ServiceDown stays quiet while a full DEV deploy recreates the namespace
+    interval: 30s
+    input_series:
+      - series: 'kube_deployment_status_replicas_available{namespace="citycare-dev", deployment="auth-service", job="kube-state-metrics"}'
+        values: '0x14'
+      - series: 'kube_namespace_created{namespace="citycare-dev", job="kube-state-metrics"}'
+        values: '0x14'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ServiceDown
+        exp_alerts: []
+
+  - name: ServiceTargetDown fires when no pod of a service can be scraped
+    interval: 30s
+    input_series:
+      - series: 'up{namespace="citycare-dev", job="billing-service", pod="billing-service-6c9f-x2k4p"}'
+        values: '1x4 0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ServiceTargetDown
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: citycare-dev, job: billing-service }
+            exp_annotations:
+              summary: "billing-service: Prometheus cannot scrape any of its pods in citycare-dev"
+              description: "up == 0 for every target of the service for 2 minutes."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  - name: PodCrashLooping fires after 5 minutes in CrashLoopBackOff
+    interval: 30s
+    input_series:
+      - series: 'kube_pod_container_status_waiting_reason{namespace="citycare-prod", pod="patient-service-7d8b-q9w2e", container="patient-service", reason="CrashLoopBackOff", job="kube-state-metrics"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: PodCrashLooping
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PodCrashLooping
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: citycare-prod, pod: patient-service-7d8b-q9w2e, container: patient-service, job: patient-service }
+            exp_annotations:
+              summary: "patient-service-7d8b-q9w2e is crash-looping in citycare-prod"
+              description: "Container patient-service has been in CrashLoopBackOff for 5 minutes."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  - name: MySQLDown fires when the StatefulSet has no ready pod (exporter silent)
+    interval: 30s
+    input_series:
+      - series: 'kube_statefulset_status_replicas_ready{namespace="citycare-prod", statefulset="mysql", job="kube-state-metrics"}'
+        values: '1x2 0x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: MySQLDown
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: citycare-prod, job: mysql }
+            exp_annotations:
+              summary: "MySQL is down in citycare-prod"
+              description: "mysql_up is 0 or the mysql StatefulSet has no ready pod. Appointments and billing cannot work."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  # 2 requests/s, 10 % of them 5xx, for 20 minutes.
+  - name: HighErrorRate fires on a busy service
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-dev", job="billing-service", method="GET", route="/invoices", status="200"}'
+        values: '0+54x40'
+      - series: 'http_requests_total{namespace="citycare-dev", job="billing-service", method="GET", route="/invoices", status="500"}'
+        values: '0+6x40'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: citycare-dev, job: billing-service }
+            exp_annotations:
+              summary: "billing-service: 10% of requests fail (5xx)"
+              description: "More than 5 % of the requests of billing-service in citycare-dev have returned 5xx for 10 minutes. Logs: {app=\"billing-service\", level=\"error\"}."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  # 0.033 requests/s, half of them 5xx: below the 0.05 requests/s guard.
+  - name: HighErrorRate ignores a quiet service
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-dev", job="auth-service", method="POST", route="/login", status="200"}'
+        values: '0+0.5x40'
+      - series: 'http_requests_total{namespace="citycare-dev", job="auth-service", method="POST", route="/login", status="503"}'
+        values: '0+0.5x40'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HighErrorRate
+        exp_alerts: []
+
+  - name: RabbitMQBacklog fires after 10 minutes above 100 ready messages
+    interval: 30s
+    input_series:
+      - series: 'rabbitmq_queue_messages_ready{namespace="citycare-prod", job="rabbitmq", pod="rabbitmq-0"}'
+        values: '150x30'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: RabbitMQBacklog
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: citycare-prod, job: rabbitmq }
+            exp_annotations:
+              summary: "150 messages are waiting in RabbitMQ (citycare-prod)"
+              description: "More than 100 ready messages for 10 minutes: a consumer is slow or stopped. Check events_consumed_total on the Service dashboard."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  # The first drop of a pod creates the series: increase() sees nothing, the "offset" part does.
+  # 20 minutes later the series is old and the alert resolves.
+  - name: EventsDropped fires on the first dropped event
+    interval: 30s
+    input_series:
+      - series: 'events_consumed_total{namespace="citycare-dev", job="notification-service", pod="notification-service-5f6d-k8s7d", routing_key="appointment.booked", result="dropped"}'
+        values: '_x10 1x60'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: EventsDropped
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: citycare-dev, job: notification-service, routing_key: appointment.booked }
+            exp_annotations:
+              summary: "notification-service dropped appointment.booked events"
+              description: "Events were given up after their retries in the last 15 minutes. Logs: {app=\"notification-service\"} |= \"dropped\"."
+              runbook: k3s/monitoring/README.md#alert-reference
+      - eval_time: 25m
+        alertname: EventsDropped
+        exp_alerts: []
+
+  # 4 % free: the warning (after 10 min) and the critical (after 5 min) both fire; Alertmanager then
+  # mutes the warning, because both carry job="node-disk".
+  - name: Disk alerts fire on a filling disk
+    interval: 30s
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="node-exporter", mountpoint="/var/lib/citycare-data", device="/dev/nvme1n1", fstype="ext4"}'
+        values: '4x30'
+      - series: 'node_filesystem_size_bytes{job="node-exporter", mountpoint="/var/lib/citycare-data", device="/dev/nvme1n1", fstype="ext4"}'
+        values: '100x30'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: NodeDiskFilling
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: NodeDiskAlmostFull
+        exp_alerts:
+          - exp_labels: { severity: critical, job: node-disk, mountpoint: /var/lib/citycare-data }
+            exp_annotations:
+              summary: "Disk /var/lib/citycare-data is almost full: 4.0 % free"
+              description: "Less than 5 % free. Databases and k3s stop writing when the disk is full."
+              runbook: k3s/monitoring/README.md#alert-reference
+      - eval_time: 11m
+        alertname: NodeDiskFilling
+        exp_alerts:
+          - exp_labels: { severity: warning, job: node-disk, mountpoint: /var/lib/citycare-data }
+            exp_annotations:
+              summary: "Disk /var/lib/citycare-data has 4.0 % free"
+              description: "Less than 15 % free for 10 minutes. / holds images, Prometheus and Loki; /var/lib/citycare-data holds the databases."
+              runbook: k3s/monitoring/README.md#alert-reference
