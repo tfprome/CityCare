@@ -1,0 +1,145 @@
+# Unit tests for ../slo.yaml: promtool test rules (ci/scripts/check-monitoring.sh runs them).
+# Times start at 0; one sample every 30 s. Values are compared rounded to 0.0001 (float sums are not exact). The gateway serves 2 requests/s (60 per sample) unless noted.
+rule_files: [../slo.yaml]
+evaluation_interval: 30s
+
+tests:
+  # 0.1 % errors and 2 % slow requests: inside both objectives. /api/health fails all the time, but it is
+  # the CronJob's probe and must not count.
+  - name: SLIs and 7-day budgets for known traffic
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="200"}'
+        values: '0+59.94x200'
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="502"}'
+        values: '0+0.06x200'
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/health", status="503"}'
+        values: '0+30x200'
+      - series: 'http_request_duration_seconds_count{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="200"}'
+        values: '0+60x200'
+      - series: 'http_request_duration_seconds_bucket{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="200", le="0.5"}'
+        values: '0+58.8x200'
+    promql_expr_test:
+      - expr: round(slo:api_requests:rate5m, 0.0001)
+        eval_time: 30m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 2
+      - expr: round(slo:api_error_ratio:rate1h, 0.0001)
+        eval_time: 30m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 0.001
+      - expr: round(slo:api_slow_ratio:rate5m, 0.0001)
+        eval_time: 30m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 0.02
+      - expr: round(slo:api_availability:ratio_7d, 0.0001)
+        eval_time: 60m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 0.999
+      - expr: round(slo:api_error_budget_remaining:ratio_7d, 0.0001)
+        eval_time: 60m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 0.8
+      - expr: round(slo:api_latency_good:ratio_7d, 0.0001)
+        eval_time: 60m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 0.98
+      - expr: round(slo:api_latency_budget_remaining:ratio_7d, 0.0001)
+        eval_time: 60m
+        exp_samples:
+          - labels: '{namespace="citycare-prod"}'
+            value: 0.6
+    alert_rule_test:
+      - { eval_time: 60m, alertname: APIErrorBudgetBurnFast, exp_alerts: [] }
+      - { eval_time: 60m, alertname: APILatencyBudgetBurnFast, exp_alerts: [] }
+
+  # No 5xx has happened yet: the error series does not exist, the ratio must read 0 (not be missing).
+  - name: Error ratio is 0 before the first 5xx
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-dev", job="api-gateway", route="/api/patients", status="200"}'
+        values: '0+60x40'
+    promql_expr_test:
+      - expr: round(slo:api_error_ratio:rate5m, 0.0001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{namespace="citycare-dev"}'
+            value: 0
+
+  # 10 % of requests fail: the fast burn pages after 2 minutes; the slow burn needs 15 minutes.
+  - name: Fast burn fires on a sustained 10 % error rate
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/billing", status="200"}'
+        values: '0+54x60'
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/billing", status="503"}'
+        values: '0+6x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: APIErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels: { severity: critical, job: api-gateway, slo: availability, namespace: citycare-prod }
+            exp_annotations:
+              summary: "/api error budget burns 14x too fast: 10% of requests fail (citycare-prod)"
+              description: "Over the last hour, and still in the last 5 minutes, more than 7.2 % of /api requests returned 5xx. At this rate the 7-day budget (0.5 %) is gone in about 12 hours. Find the failing service: Overview dashboard, 5xx % by service."
+              runbook: k3s/monitoring/README.md#service-level-slo
+      - eval_time: 10m
+        alertname: APIErrorBudgetBurnSlow
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: APIErrorBudgetBurnSlow
+        exp_alerts:
+          - exp_labels: { severity: warning, job: api-gateway, slo: availability, namespace: citycare-prod }
+            exp_annotations:
+              summary: "/api error budget burns 6x too fast: 10% of requests fail (citycare-prod)"
+              description: "Over the last 6 hours, and still in the last 30 minutes, more than 3 % of /api requests returned 5xx. At this rate the 7-day budget (0.5 %) is gone in about 28 hours."
+              runbook: k3s/monitoring/README.md#service-level-slo
+
+  # 50 minutes of clean traffic, then every request fails for 3 minutes: the 5-minute window is bad, but
+  # the hour is still under 7.2 %, so nobody is paged for a short blip.
+  - name: A short spike does not page
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/auth", status="200"}'
+        values: '0+60x99 5940x6'
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/auth", status="500"}'
+        values: '0x99 0+60x6'
+    alert_rule_test:
+      - { eval_time: 53m, alertname: APIErrorBudgetBurnFast, exp_alerts: [] }
+
+  # One request every 5 minutes (0.0033/s), half of them failing: under the traffic guard.
+  - name: Quiet traffic does not page
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-dev", job="api-gateway", route="/api/auth", status="200"}'
+        values: '0+0.05x120'
+      - series: 'http_requests_total{namespace="citycare-dev", job="api-gateway", route="/api/auth", status="500"}'
+        values: '0+0.05x120'
+    alert_rule_test:
+      - { eval_time: 30m, alertname: APIErrorBudgetBurnFast, exp_alerts: [] }
+
+  # 90 % of requests take longer than 0.5 s.
+  - name: Latency fast burn fires when most requests are slow
+    interval: 30s
+    input_series:
+      - series: 'http_requests_total{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="200"}'
+        values: '0+60x40'
+      - series: 'http_request_duration_seconds_count{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="200"}'
+        values: '0+60x40'
+      - series: 'http_request_duration_seconds_bucket{namespace="citycare-prod", job="api-gateway", route="/api/appointments", status="200", le="0.5"}'
+        values: '0+6x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: APILatencyBudgetBurnFast
+        exp_alerts:
+          - exp_labels: { severity: critical, job: api-gateway, slo: latency, namespace: citycare-prod }
+            exp_annotations:
+              summary: "/api latency budget burns 14x too fast: 90% of requests take over 0.5 s (citycare-prod)"
+              description: "Over the last hour, and still in the last 5 minutes, more than 72 % of /api requests took longer than 0.5 s (objective: at most 5 %). Overview dashboard, p95 latency by service."
+              runbook: k3s/monitoring/README.md#service-level-slo

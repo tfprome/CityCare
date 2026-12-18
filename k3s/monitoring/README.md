@@ -63,6 +63,7 @@ kubectl -n citycare-dev port-forward svc/mailhog 8025:8025       # DEV alert ema
 | `config/grafana-*.yaml` | Datasources (uids `prometheus`, `loki`, `alertmanager`) and the dashboard folder. |
 | `alertmanager/dev.yml`, `prod.yml`, `citycare.tmpl` | Routing (same tree in both), receivers, and the plain-text message. |
 | `rules/alerts.yaml` | Alert rules (#660910): services, pods, databases, queue, node, the monitoring stack. |
+| `rules/slo.yaml` | The SLO (#660911): recorded SLIs, the 7-day window and error budgets, burn-rate alerts. |
 | `rules/tests/*.yaml` | promtool unit tests of the rules. Not deployed; `ci/scripts/check-monitoring.sh` runs them (Jenkins: *Monitoring DEV*). |
 | `dashboards/*.json` | Grafana dashboards (#660909). |
 
@@ -94,7 +95,7 @@ In Grafana, folder **CityCare**. Each dashboard has a *Namespace* picker (`cityc
 
 | Dashboard | Answers | Main panels |
 |---|---|---|
-| **CityCare · Overview** (`citycare-overview`) | Is everything healthy right now? | Firing alerts; one table row per service (up, replicas, requests/s, 5xx %, p95, restarts in 1 h) with links to the service dashboard; RabbitMQ, MySQL, MongoDB, node memory and disk |
+| **CityCare · Overview** (`citycare-overview`) | Is everything healthy right now? | Firing alerts; one table row per service (up, replicas, requests/s, 5xx %, p95, restarts in 1 h) with links to the service dashboard; the **service level** (7-day availability and latency, budgets left, burn rate); RabbitMQ, MySQL, MongoDB, node memory and disk |
 | **CityCare · Service** (`citycare-service`) | What is wrong with this one service? | Pick the service. Requests by route and status, error ratio, latency p50/p95/p99 and the share under 0.5 s (SLO); replicas and HPA, restarts and the last termination reason (OOMKilled), CPU/memory against limits, throttling; RabbitMQ events published and consumed; event-loop lag; log lines by level and the logs, with a search box |
 | **CityCare · Data & platform** (`citycare-platform`) | Are the data stores, the node and the monitoring stack OK? | RabbitMQ queue depth and message rates; MySQL and MongoDB up, connections, queries; StatefulSets; node CPU, memory, disks (`/`, `/var/lib/citycare-data`), network; memory of the monitoring pods against the ARD-010 budget |
 
@@ -181,6 +182,32 @@ Known gap: a Deployment that is **deleted** (not scaled to 0) leaves no series, 
 Change a rule: edit `rules/*.yaml` and its test in `rules/tests/`, run `ci/scripts/check-monitoring.sh` (needs Docker), then `deploy.sh` (Prometheus restarts only when the rules changed).
 
 To silence an alert during planned work: Alertmanager UI → *New silence*, or `amtool silence add alertname=ServiceDown job=billing-service --duration=1h --alertmanager.url=http://localhost:9093`. Silences are kept on an emptyDir, so a restart of the Alertmanager pod clears them.
+
+## Service level (SLO)
+
+BR-05.3, measured over a **7-day** window at the **api-gateway** (every `/api` request from nginx passes through it; `GET /api/health`, the health-alert probe, is left out):
+
+| SLI | Objective | Error budget (7 days) | Recorded as |
+|---|---|---|---|
+| Availability: requests that do not return 5xx | **99.5 %** | 0.5 % of requests | `slo:api_availability:ratio_7d`, `slo:api_error_budget_remaining:ratio_7d` |
+| Latency: requests that take under 0.5 s | **95 %** (p95 < 500 ms) | 5 % of requests | `slo:api_latency_good:ratio_7d`, `slo:api_latency_budget_remaining:ratio_7d` |
+
+The short windows are recorded too (`slo:api_error_ratio:rate5m|30m|1h|6h`, `slo:api_slow_ratio:…`, `slo:api_requests:…`). On the **Overview** dashboard, the row *Service level* shows the 7-day numbers, the budget left (100 % untouched, 0 % spent, below 0 missed) and the burn rate.
+
+**Burn-rate alerts** (multiwindow; burn rate 1 = the budget lasts exactly 7 days):
+
+| Alert | Severity | Fires when | Budget gone in |
+|---|---|---|---|
+| `APIErrorBudgetBurnFast` | critical | error ratio over 7.2 % (14.4 × 0.5 %) in the last hour **and** the last 5 min, for 2 min | ~12 h |
+| `APIErrorBudgetBurnSlow` | warning | over 3 % (6 × 0.5 %) in the last 6 h **and** 30 min, for 15 min | ~28 h |
+| `APILatencyBudgetBurnFast` | critical | over 72 % of requests slower than 0.5 s, 1 h and 5 min | ~12 h |
+| `APILatencyBudgetBurnSlow` | warning | over 30 % slower than 0.5 s, 6 h and 30 min | ~28 h |
+
+They need at least 0.005 requests/s (18 an hour) in the long window, so one failed request in a quiet night does not page. They carry `job="api-gateway"`: a fast burn mutes the slow one. What to do: find the service on the Overview (*5xx % by service*, *p95 latency by service*), then its Service dashboard and logs.
+
+Limits: if the gateway itself is down there is no traffic to measure (`ServiceDown` and the health-alert CronJob report it). The window is history on the node's disk: a node rebuild starts it again (ARD-010).
+
+To see it move in DEV, call a route that fails or is slow in a loop for a few minutes, for example with MySQL stopped (`kubectl -n citycare-dev scale statefulset/mysql --replicas=0`, then `--replicas=1`).
 
 ## Resources
 
