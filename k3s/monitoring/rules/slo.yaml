@@ -1,0 +1,162 @@
+# CityCare service level (#660911, BR-05.3): measured over 7 days, with burn-rate alerts.
+#
+#   Availability: 99.5 % of /api requests succeed (not 5xx).        error budget: 0.5 % of requests
+#   Latency:      p95 < 500 ms, i.e. 95 % of /api requests take
+#                 less than 0.5 s (the histogram has a 0.5 s bucket). error budget: 5 % of requests
+#
+# Measured at the api-gateway: every /api request from nginx passes through it, so it counts what customers
+# see, including 502/503/504 when a service behind it is down. GET /api/health is left out: it is the
+# health-alert CronJob's probe (every 5 minutes), not a customer. If the gateway itself is down there is
+# nothing to measure here: ServiceDown (alerts.yaml) and the health-alert CronJob report that.
+#
+# Recorded series (namespace label only, so the dashboards' namespace picker works):
+#   slo:api_requests:rate<W>, slo:api_errors:rate<W>, slo:api_slow:rate<W>         requests/s, W = 5m 30m 1h 6h
+#   slo:api_error_ratio:rate<W>, slo:api_slow_ratio:rate<W>                       share of requests, 0-1
+#   slo:api_availability:ratio_7d, slo:api_latency_good:ratio_7d                  the SLIs over the 7-day window
+#   slo:api_error_budget_remaining:ratio_7d, slo:api_latency_budget_remaining:ratio_7d
+#                                                                                 1 = untouched, 0 = spent, < 0 = overspent
+# The window is 7 days (ARD-010): Prometheus keeps 8. A node rebuild starts it again.
+#
+# Burn rate = error ratio / error budget. At burn rate 1 the budget lasts exactly 7 days.
+# Multiwindow alerts (Google SRE workbook): a long window says it is serious, a short one says it is still
+# happening, so the alert also resolves soon after the problem stops.
+#   fast  14.4x over 1h and 5m    critical  budget gone in ~12 h     (7 d / 14.4)
+#   slow   6x   over 6h and 30m   warning   budget gone in ~28 h     (7 d / 6)
+# Traffic guard: at least 0.005 requests/s (18 an hour) in the long window, so one failed request in a
+# quiet night does not page. Unit tests: rules/tests/slo-test.yaml.
+groups:
+  # ------------------------------------------------------------------ SLIs, every 30 s
+  # 5xx series appear only after the first 5xx, so the error rates fall back to 0 * requests: the ratios
+  # then read 0 instead of being missing.
+  - name: citycare-slo-sli
+    rules:
+      - record: slo:api_requests:rate5m
+        expr: sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[5m]))
+      - record: slo:api_requests:rate30m
+        expr: sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[30m]))
+      - record: slo:api_requests:rate1h
+        expr: sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[1h]))
+      - record: slo:api_requests:rate6h
+        expr: sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[6h]))
+
+      - record: slo:api_errors:rate5m
+        expr: |
+          sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", status=~"5.."}[5m]))
+          or 0 * slo:api_requests:rate5m
+      - record: slo:api_errors:rate30m
+        expr: |
+          sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", status=~"5.."}[30m]))
+          or 0 * slo:api_requests:rate30m
+      - record: slo:api_errors:rate1h
+        expr: |
+          sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", status=~"5.."}[1h]))
+          or 0 * slo:api_requests:rate1h
+      - record: slo:api_errors:rate6h
+        expr: |
+          sum by (namespace) (rate(http_requests_total{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", status=~"5.."}[6h]))
+          or 0 * slo:api_requests:rate6h
+
+      # Slow = all requests minus those that finished within 0.5 s (bucket le="0.5").
+      - record: slo:api_slow:rate5m
+        expr: |
+          sum by (namespace) (rate(http_request_duration_seconds_count{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[5m]))
+          - sum by (namespace) (rate(http_request_duration_seconds_bucket{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", le="0.5"}[5m]))
+      - record: slo:api_slow:rate30m
+        expr: |
+          sum by (namespace) (rate(http_request_duration_seconds_count{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[30m]))
+          - sum by (namespace) (rate(http_request_duration_seconds_bucket{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", le="0.5"}[30m]))
+      - record: slo:api_slow:rate1h
+        expr: |
+          sum by (namespace) (rate(http_request_duration_seconds_count{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[1h]))
+          - sum by (namespace) (rate(http_request_duration_seconds_bucket{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", le="0.5"}[1h]))
+      - record: slo:api_slow:rate6h
+        expr: |
+          sum by (namespace) (rate(http_request_duration_seconds_count{namespace=~"citycare-.*", job="api-gateway", route!="/api/health"}[6h]))
+          - sum by (namespace) (rate(http_request_duration_seconds_bucket{namespace=~"citycare-.*", job="api-gateway", route!="/api/health", le="0.5"}[6h]))
+
+      # No traffic: 0 / 0 is NaN, which no alert threshold matches.
+      - record: slo:api_error_ratio:rate5m
+        expr: slo:api_errors:rate5m / slo:api_requests:rate5m
+      - record: slo:api_error_ratio:rate30m
+        expr: slo:api_errors:rate30m / slo:api_requests:rate30m
+      - record: slo:api_error_ratio:rate1h
+        expr: slo:api_errors:rate1h / slo:api_requests:rate1h
+      - record: slo:api_error_ratio:rate6h
+        expr: slo:api_errors:rate6h / slo:api_requests:rate6h
+
+      - record: slo:api_slow_ratio:rate5m
+        expr: slo:api_slow:rate5m / slo:api_requests:rate5m
+      - record: slo:api_slow_ratio:rate30m
+        expr: slo:api_slow:rate30m / slo:api_requests:rate30m
+      - record: slo:api_slow_ratio:rate1h
+        expr: slo:api_slow:rate1h / slo:api_requests:rate1h
+      - record: slo:api_slow_ratio:rate6h
+        expr: slo:api_slow:rate6h / slo:api_requests:rate6h
+
+  # ------------------------------------------------------------------ the 7-day window, every 5 minutes
+  # Sums of the 5-minute rates recorded every 30 s: each request is counted about 10 times, in the errors
+  # and in the total alike, so the ratio is exact and the query reads one series instead of every raw one.
+  - name: citycare-slo-window
+    interval: 5m
+    rules:
+      - record: slo:api_availability:ratio_7d
+        expr: 1 - sum_over_time(slo:api_errors:rate5m[7d]) / sum_over_time(slo:api_requests:rate5m[7d])
+      - record: slo:api_latency_good:ratio_7d
+        expr: 1 - sum_over_time(slo:api_slow:rate5m[7d]) / sum_over_time(slo:api_requests:rate5m[7d])
+      - record: slo:api_error_budget_remaining:ratio_7d
+        expr: 1 - (1 - slo:api_availability:ratio_7d) / 0.005
+      - record: slo:api_latency_budget_remaining:ratio_7d
+        expr: 1 - (1 - slo:api_latency_good:ratio_7d) / 0.05
+
+  # ------------------------------------------------------------------ burn-rate alerts
+  # job="api-gateway": Alertmanager groups them with the gateway, and a fast burn (critical) mutes the
+  # slow burn and the gateway's own warnings (inhibit rule on job).
+  - name: citycare-slo-alerts
+    rules:
+      - alert: APIErrorBudgetBurnFast
+        expr: |
+          slo:api_error_ratio:rate1h > (14.4 * 0.005)
+          and slo:api_error_ratio:rate5m > (14.4 * 0.005)
+          and slo:api_requests:rate1h > 0.005
+        for: 2m
+        labels: { severity: critical, job: api-gateway, slo: availability }
+        annotations:
+          summary: "/api error budget burns 14x too fast: {{ $value | humanizePercentage }} of requests fail ({{ $labels.namespace }})"
+          description: "Over the last hour, and still in the last 5 minutes, more than 7.2 % of /api requests returned 5xx. At this rate the 7-day budget (0.5 %) is gone in about 12 hours. Find the failing service: Overview dashboard, 5xx % by service."
+          runbook: k3s/monitoring/README.md#service-level-slo
+
+      - alert: APIErrorBudgetBurnSlow
+        expr: |
+          slo:api_error_ratio:rate6h > (6 * 0.005)
+          and slo:api_error_ratio:rate30m > (6 * 0.005)
+          and slo:api_requests:rate6h > 0.005
+        for: 15m
+        labels: { severity: warning, job: api-gateway, slo: availability }
+        annotations:
+          summary: "/api error budget burns 6x too fast: {{ $value | humanizePercentage }} of requests fail ({{ $labels.namespace }})"
+          description: "Over the last 6 hours, and still in the last 30 minutes, more than 3 % of /api requests returned 5xx. At this rate the 7-day budget (0.5 %) is gone in about 28 hours."
+          runbook: k3s/monitoring/README.md#service-level-slo
+
+      - alert: APILatencyBudgetBurnFast
+        expr: |
+          slo:api_slow_ratio:rate1h > (14.4 * 0.05)
+          and slo:api_slow_ratio:rate5m > (14.4 * 0.05)
+          and slo:api_requests:rate1h > 0.005
+        for: 2m
+        labels: { severity: critical, job: api-gateway, slo: latency }
+        annotations:
+          summary: "/api latency budget burns 14x too fast: {{ $value | humanizePercentage }} of requests take over 0.5 s ({{ $labels.namespace }})"
+          description: "Over the last hour, and still in the last 5 minutes, more than 72 % of /api requests took longer than 0.5 s (objective: at most 5 %). Overview dashboard, p95 latency by service."
+          runbook: k3s/monitoring/README.md#service-level-slo
+
+      - alert: APILatencyBudgetBurnSlow
+        expr: |
+          slo:api_slow_ratio:rate6h > (6 * 0.05)
+          and slo:api_slow_ratio:rate30m > (6 * 0.05)
+          and slo:api_requests:rate6h > 0.005
+        for: 15m
+        labels: { severity: warning, job: api-gateway, slo: latency }
+        annotations:
+          summary: "/api latency budget burns 6x too fast: {{ $value | humanizePercentage }} of requests take over 0.5 s ({{ $labels.namespace }})"
+          description: "Over the last 6 hours, and still in the last 30 minutes, more than 30 % of /api requests took longer than 0.5 s (objective: at most 5 %)."
+          runbook: k3s/monitoring/README.md#service-level-slo
