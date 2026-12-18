@@ -1,0 +1,356 @@
+# CityCare alert rules (#660910, BR-05.2): a service is down or crash-looping, a data store, the queue,
+# the disk or the node is in trouble, or the monitoring stack itself is failing.
+# Loaded by Prometheus from ConfigMap "prometheus-rules" (deploy.sh copies rules/*.yaml as they are: no
+# templating, so the app namespace is matched as citycare-.*; each cluster only sees its own).
+# The SLO and its burn-rate alerts are in slo.yaml. Unit tests: rules/tests/ (ci/scripts/check-monitoring.sh).
+#
+# Every alert carries "job" and "severity": Alertmanager groups by alertname + job, and a critical alert
+# mutes the warnings of the same job (alertmanager/<env>.yml). For kube-state-metrics series, "job" is
+# set to the deployment / statefulset / container name, so it names the app, like up{job="billing-service"}.
+#   critical: sent after 10 s, repeated every hour        warning: after 30 s, every 4 hours
+# What to do for each alert: k3s/monitoring/README.md, "Alert reference".
+#
+# Two guards keep planned events quiet (they use "unless", so a missing guard series never hides an alert):
+#   boot:       unless on() (time() - max(node_boot_time_seconds) < N)
+#               PROD stops every night; while the node starts, pods are not ready yet. Like the
+#               health-alert CronJob, nothing is reported in the first 10 minutes after boot.
+#   namespace:  unless on(namespace) (time() - kube_namespace_created < N)
+#               a full DEV deploy deletes citycare-dev and creates it again: give the new pods 10 minutes.
+# Restart alerts look back 15 minutes, so their guards are 20 minutes.
+groups:
+  # ------------------------------------------------------------------ is each service up?
+  - name: citycare-availability
+    rules:
+      # Also fires when a service is scaled to 0 (the "kill a service" check), or when every pod of it
+      # fails its readiness probe. Not when the Deployment is deleted: then there is no series at all
+      # (in PROD the health-alert CronJob still reports /api/health failing).
+      - alert: ServiceDown
+        expr: |
+          label_replace(
+            max by (namespace, deployment) (
+              kube_deployment_status_replicas_available{namespace=~"citycare-.*", deployment=~"api-gateway|auth-service|patient-service|appointment-service|billing-service|notification-service|frontend"}
+            ) == 0,
+            "job", "$1", "deployment", "(.*)")
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down: no replica is available in {{ $labels.namespace }}"
+          description: "The Deployment has 0 available replicas (scaled to 0, or no pod passes its readiness probe)."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      # The pods are there but Prometheus cannot read /metrics from any of them (process hung, port blocked).
+      - alert: ServiceTargetDown
+        expr: |
+          sum by (namespace, job) (
+            up{namespace=~"citycare-.*", job=~"api-gateway|auth-service|patient-service|appointment-service|billing-service|notification-service"}
+          ) == 0
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }}: Prometheus cannot scrape any of its pods in {{ $labels.namespace }}"
+          description: "up == 0 for every target of the service for 2 minutes."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: DeploymentReplicasMissing
+        expr: |
+          label_replace(
+            max by (namespace, deployment) (kube_deployment_spec_replicas{namespace=~"citycare-.*|monitoring"})
+              > max by (namespace, deployment) (kube_deployment_status_replicas_available{namespace=~"citycare-.*|monitoring"}),
+            "job", "$1", "deployment", "(.*)")
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} runs with fewer replicas than wanted in {{ $labels.namespace }}"
+          description: "Available replicas have been below the desired count for 10 minutes ({{ $value }} wanted)."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: HPAMaxedOut
+        expr: |
+          label_replace(
+            max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_desired_replicas{namespace=~"citycare-.*"})
+              >= max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace=~"citycare-.*"}),
+            "job", "$1", "horizontalpodautoscaler", "(.*)")
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} has been at its maximum replicas for 15 minutes"
+          description: "The HPA wants more replicas than it is allowed ({{ $value }}): the load is higher than planned."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+  # ------------------------------------------------------------------ pods
+  - name: citycare-pods
+    rules:
+      - alert: PodCrashLooping
+        expr: |
+          label_replace(
+            max by (namespace, pod, container) (
+              kube_pod_container_status_waiting_reason{namespace=~"citycare-.*|monitoring|monitoring-host", reason="CrashLoopBackOff"}
+            ) == 1,
+            "job", "$1", "container", "(.*)")
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.pod }} is crash-looping in {{ $labels.namespace }}"
+          description: "Container {{ $labels.container }} has been in CrashLoopBackOff for 5 minutes."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: PodRestarting
+        expr: |
+          label_replace(
+            max by (namespace, pod, container) (
+              increase(kube_pod_container_status_restarts_total{namespace=~"citycare-.*|monitoring|monitoring-host"}[15m])
+            ) > 2,
+            "job", "$1", "container", "(.*)")
+          unless on() (time() - max(node_boot_time_seconds) < 1200)
+          unless on(namespace) (time() - kube_namespace_created < 1200)
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.pod }} restarted {{ $value | printf \"%.0f\" }} times in 15 minutes"
+          description: "Container {{ $labels.container }} in {{ $labels.namespace }} keeps restarting. See its last termination reason."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: ContainerOOMKilled
+        expr: |
+          label_replace(
+            max by (namespace, pod, container) (
+              kube_pod_container_status_last_terminated_reason{namespace=~"citycare-.*|monitoring|monitoring-host", reason="OOMKilled"}
+            ) == 1
+            and on(namespace, pod, container)
+            max by (namespace, pod, container) (
+              increase(kube_pod_container_status_restarts_total{namespace=~"citycare-.*|monitoring|monitoring-host"}[10m])
+            ) > 0,
+            "job", "$1", "container", "(.*)")
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.container }} was killed for using too much memory ({{ $labels.pod }})"
+          description: "The container restarted in the last 10 minutes after an OOM kill: its memory limit is too low, or it leaks."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+  # ------------------------------------------------------------------ databases and the message broker
+  - name: citycare-data
+    rules:
+      # The exporter says the database does not answer, or the StatefulSet has no ready pod
+      # (which also covers the exporter being unable to report).
+      - alert: MySQLDown
+        expr: |
+          (
+            label_replace(max by (namespace) (mysql_up{namespace=~"citycare-.*"}) == 0, "job", "mysql", "namespace", ".*")
+            or
+            label_replace(max by (namespace) (kube_statefulset_status_replicas_ready{namespace=~"citycare-.*", statefulset="mysql"}) == 0, "job", "mysql", "namespace", ".*")
+          )
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "MySQL is down in {{ $labels.namespace }}"
+          description: "mysql_up is 0 or the mysql StatefulSet has no ready pod. Appointments and billing cannot work."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: MongoDBDown
+        expr: |
+          (
+            label_replace(max by (namespace) (mongodb_up{namespace=~"citycare-.*"}) == 0, "job", "mongo", "namespace", ".*")
+            or
+            label_replace(max by (namespace) (kube_statefulset_status_replicas_ready{namespace=~"citycare-.*", statefulset="mongo"}) == 0, "job", "mongo", "namespace", ".*")
+          )
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "MongoDB is down in {{ $labels.namespace }}"
+          description: "mongodb_up is 0 or the mongo StatefulSet has no ready pod. Login, patients and notifications cannot work."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: RabbitMQDown
+        expr: |
+          (
+            label_replace(max by (namespace) (up{namespace=~"citycare-.*", job="rabbitmq"}) == 0, "job", "rabbitmq", "namespace", ".*")
+            or
+            label_replace(max by (namespace) (kube_statefulset_status_replicas_ready{namespace=~"citycare-.*", statefulset="rabbitmq"}) == 0, "job", "rabbitmq", "namespace", ".*")
+          )
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "RabbitMQ is down in {{ $labels.namespace }}"
+          description: "The broker cannot be scraped or its StatefulSet has no ready pod. Events (emails, invoices) are not delivered."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: DBExporterDown
+        expr: |
+          max by (namespace, job) (up{namespace=~"citycare-.*", job=~"mysqld-exporter|mongodb-exporter"}) == 0
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} cannot be scraped in {{ $labels.namespace }}"
+          description: "Database metrics are missing, so MySQLDown / MongoDBDown rely on the StatefulSet state only."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+  # ------------------------------------------------------------------ requests, per service
+  # Quiet services are left out (fewer than 0.05 requests/s, 3 per minute): one failed request in a
+  # quiet hour is not a trend. The SLO burn-rate alerts (slo.yaml) watch the whole /api.
+  - name: citycare-traffic
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum by (namespace, job) (rate(http_requests_total{namespace=~"citycare-.*", status=~"5.."}[5m]))
+            /
+            sum by (namespace, job) (rate(http_requests_total{namespace=~"citycare-.*"}[5m]))
+          ) > 0.05
+          and on(namespace, job)
+          sum by (namespace, job) (rate(http_requests_total{namespace=~"citycare-.*"}[5m])) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests fail (5xx)"
+          description: "More than 5 % of the requests of {{ $labels.job }} in {{ $labels.namespace }} have returned 5xx for 10 minutes. Logs: {app=\"{{ $labels.job }}\", level=\"error\"}."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (namespace, job, le) (rate(http_request_duration_seconds_bucket{namespace=~"citycare-.*"}[5m]))
+          ) > 0.5
+          and on(namespace, job)
+          sum by (namespace, job) (rate(http_requests_total{namespace=~"citycare-.*"}[5m])) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }}: p95 latency is {{ $value | humanizeDuration }}"
+          description: "The 95th percentile of {{ $labels.job }} in {{ $labels.namespace }} has been above 0.5 s for 10 minutes."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+  # ------------------------------------------------------------------ events (RabbitMQ)
+  - name: citycare-queue
+    rules:
+      - alert: RabbitMQBacklog
+        expr: |
+          label_replace(sum by (namespace) (rabbitmq_queue_messages_ready{namespace=~"citycare-.*"}), "job", "rabbitmq", "namespace", ".*") > 100
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} messages are waiting in RabbitMQ ({{ $labels.namespace }})"
+          description: "More than 100 ready messages for 10 minutes: a consumer is slow or stopped. Check events_consumed_total on the Service dashboard."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: RabbitMQNoConsumers
+        expr: |
+          label_replace(sum by (namespace) (rabbitmq_consumers{namespace=~"citycare-.*"}), "job", "rabbitmq", "namespace", ".*") == 0
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+          unless on(namespace) (time() - kube_namespace_created < 600)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Nothing consumes RabbitMQ events in {{ $labels.namespace }}"
+          description: "0 consumers for 5 minutes: published events pile up and no email or invoice follows."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      # A message the consumer gave up on (after its retries). The second part catches the first drop of
+      # a pod: the counter series is created at that moment, and increase() cannot see a series' first value.
+      - alert: EventsDropped
+        expr: |
+          sum by (namespace, job, routing_key) (increase(events_consumed_total{namespace=~"citycare-.*", result="dropped"}[15m])) > 0
+          or
+          sum by (namespace, job, routing_key) (
+            events_consumed_total{namespace=~"citycare-.*", result="dropped"}
+            unless events_consumed_total{namespace=~"citycare-.*", result="dropped"} offset 15m
+          ) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} dropped {{ $labels.routing_key }} events"
+          description: "Events were given up after their retries in the last 15 minutes. Logs: {app=\"{{ $labels.job }}\"} |= \"dropped\"."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+  # ------------------------------------------------------------------ the node
+  # "job" names the resource (node-disk, node-memory, node-cpu), so a critical disk alert mutes only the
+  # disk warning, not a memory warning.
+  - name: citycare-node
+    rules:
+      - alert: NodeDiskFilling
+        expr: |
+          100 * min by (mountpoint) (node_filesystem_avail_bytes{mountpoint=~"/|/var/lib/citycare-data"})
+            / min by (mountpoint) (node_filesystem_size_bytes{mountpoint=~"/|/var/lib/citycare-data"}) < 15
+        for: 10m
+        labels: { severity: warning, job: node-disk }
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} has {{ $value | printf \"%.1f\" }} % free"
+          description: "Less than 15 % free for 10 minutes. / holds images, Prometheus and Loki; /var/lib/citycare-data holds the databases."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: NodeDiskAlmostFull
+        expr: |
+          100 * min by (mountpoint) (node_filesystem_avail_bytes{mountpoint=~"/|/var/lib/citycare-data"})
+            / min by (mountpoint) (node_filesystem_size_bytes{mountpoint=~"/|/var/lib/citycare-data"}) < 5
+        for: 5m
+        labels: { severity: critical, job: node-disk }
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} is almost full: {{ $value | printf \"%.1f\" }} % free"
+          description: "Less than 5 % free. Databases and k3s stop writing when the disk is full."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: NodeMemoryLow
+        expr: |
+          100 * min(node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 10
+        for: 10m
+        labels: { severity: warning, job: node-memory }
+        annotations:
+          summary: "The node has {{ $value | printf \"%.1f\" }} % memory available"
+          description: "Less than 10 % available for 10 minutes: OOM kills are next. Look at Memory per pod (Data & platform dashboard)."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: NodeCPUHigh
+        expr: |
+          100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 90
+        for: 30m
+        labels: { severity: warning, job: node-cpu }
+        annotations:
+          summary: "Node CPU is {{ $value | printf \"%.0f\" }} % busy"
+          description: "Above 90 % for 30 minutes. On the burstable PROD t3a.medium this spends CPU credits."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+  # ------------------------------------------------------------------ the monitoring stack itself
+  - name: citycare-monitoring
+    rules:
+      - alert: MonitoringTargetDown
+        expr: |
+          up{namespace=~"monitoring|monitoring-host"} == 0
+          unless on() (time() - max(node_boot_time_seconds) < 600)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.pod }}) cannot be scraped"
+          description: "A monitoring component has been down for 5 minutes: dashboards or alerts may be incomplete."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      # If this fires, the email about it may not arrive either: it is for the Grafana "Firing alerts" panel
+      # and the Alertmanager log (kubectl -n monitoring logs deploy/alertmanager).
+      - alert: AlertmanagerNotificationsFailing
+        expr: |
+          sum by (job, integration) (rate(alertmanager_notifications_failed_total[10m])) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Alertmanager cannot send {{ $labels.integration }} notifications"
+          description: "Notifications fail for 10 minutes (DEV: MailHog SMTP; PROD: SNS, role-alert)."
+          runbook: k3s/monitoring/README.md#alert-reference
+
+      - alert: PrometheusRuleFailures
+        expr: |
+          sum by (job, rule_group) (increase(prometheus_rule_evaluation_failures_total[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Prometheus failed to evaluate rules in {{ $labels.rule_group }}"
+          description: "Some alert or SLO rules did not run in the last 10 minutes. See Status > Rule health in Prometheus."
+          runbook: k3s/monitoring/README.md#alert-reference
