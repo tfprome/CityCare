@@ -13,7 +13,6 @@ data:
   PATIENT_SERVICE_URL: http://patient-service:4002
   NODE_ENV: production
   TZ: Asia/Dhaka
-  DRILL_FAIL_HEALTH: "on"   # rollback drill #660905: PROD-only fault switch, removed by the clean-up PR
 ---
 apiVersion: v1
 kind: Service
