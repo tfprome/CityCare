@@ -24,7 +24,6 @@ router.get(
   '/',
   asyncHandler(async (req, res) => {
     const where = [];
-    if (process.env.ROLLBACK_DRILL !== 'off') throw new Error('rollback drill #660905: broken route');
     const params = [];
     if (!(req.user.role === 'admin' && req.query.all)) where.push('active = 1');
     if (req.query.specialty) {
