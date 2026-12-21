@@ -197,6 +197,29 @@ groups:
           description: "Database metrics are missing, so MySQLDown / MongoDBDown rely on the StatefulSet state only."
           runbook: k3s/monitoring/README.md#alert-reference
 
+      # The db-backup CronJob (PROD only, k3s/prod/70-db-backup.yaml): its last scheduled run has not
+      # succeeded. A run takes a few minutes (at most 20), so 25 minutes after the 18:30 run means it
+      # failed, and the alert still fires before the 19:00 stop. A run by hand
+      # (kubectl create job --from=cronjob/db-backup) that succeeds clears it. If the CronJob has never
+      # succeeded, its creation time stands in for the last success.
+      - alert: BackupFailed
+        expr: |
+          label_replace(
+            max by (namespace, cronjob) (kube_cronjob_status_last_schedule_time{namespace=~"citycare-.*", cronjob="db-backup"})
+              > on(namespace, cronjob)
+            (
+              max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace=~"citycare-.*", cronjob="db-backup"})
+              or
+              max by (namespace, cronjob) (kube_cronjob_created{namespace=~"citycare-.*", cronjob="db-backup"})
+            ),
+            "job", "db-backup", "cronjob", ".*")
+        for: 25m
+        labels: { severity: warning }
+        annotations:
+          summary: "The last database backup in {{ $labels.namespace }} did not succeed"
+          description: "No db-backup run has succeeded since the last scheduled one: today's dump is not in S3. Logs: kubectl -n {{ $labels.namespace }} logs job/<latest db-backup job> --all-containers."
+          runbook: k3s/monitoring/README.md#alert-reference
+
   # ------------------------------------------------------------------ requests, per service
   # Quiet services are left out (fewer than 0.05 requests/s, 3 per minute): one failed request in a
   # quiet hour is not a trend. The SLO burn-rate alerts (slo.yaml) watch the whole /api.

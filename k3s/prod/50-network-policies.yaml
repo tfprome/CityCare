@@ -147,6 +147,7 @@ spec:
         - podSelector: { matchLabels: { app.kubernetes.io/name: patient-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: notification-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: mongodb-exporter } }
+        - podSelector: { matchLabels: { app.kubernetes.io/name: db-backup } }   # 70-db-backup.yaml
       ports:
         - { protocol: TCP, port: 27017 }
 ---
@@ -165,6 +166,7 @@ spec:
         - podSelector: { matchLabels: { app.kubernetes.io/name: appointment-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: billing-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: mysqld-exporter } }
+        - podSelector: { matchLabels: { app.kubernetes.io/name: db-backup } }   # 70-db-backup.yaml
       ports:
         - { protocol: TCP, port: 3306 }
 ---

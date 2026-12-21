@@ -75,7 +75,7 @@ CityCare runs today only on a laptop, with Docker Compose. I will turn it into a
 |---|---|---|---|
 | Where | VM on my PC (Vagrant), `192.168.56.10` | AWS EC2 `t3a.medium`, gp3 ≤ 30 GB, in my assigned region | Second VM on my PC (Vagrant), `192.168.56.20` |
 | Built by | Vagrant + Ansible | Terraform (network, EC2, IAM, ECR, S3), then Ansible (k3s) | Vagrant + Ansible |
-| Runs | k3s, CityCare, MongoDB, MySQL, RabbitMQ, MailHog, MinIO, **Jenkins** | k3s, CityCare, MongoDB, MySQL, RabbitMQ, node and DB exporters, backup and extract CronJobs | Prometheus, Grafana, Alertmanager, Loki |
+| Runs | k3s, CityCare, MongoDB, MySQL, RabbitMQ, MailHog, **Jenkins** | k3s, CityCare, MongoDB, MySQL, RabbitMQ, node and DB exporters, backup and extract CronJobs | Prometheus, Grafana, Alertmanager, Loki |
 | Reached by | the VM's IP, through the Traefik Ingress | the instance's public IP, through Traefik on 80/443 only, at `<ip>.sslip.io`. The IP changes at every start (no Elastic IP), and `make prod-url` prints the current one. Admin access goes through **SSM only**, by instance ID | the VM's IP, Grafana only |
 
 Until the DEV VM exists, DEV runs on the k3s in WSL (`k3s/dev`, working since 3 Dec).
@@ -172,7 +172,7 @@ The job, tables and dashboard are defined as code (Databricks Asset Bundles). Th
 
 ## 7. Backup and recovery (must-have 6)
 
-- **Backups:** a nightly CronJob runs `mysqldump` and `mongodump` and writes to `trainee-<id>-citycare-s3-backup`. A lifecycle rule expires backups after 14 days. In DEV it writes to MinIO.
+- **Backups:** a CronJob runs `mysqldump` and `mongodump` at 18:30 on working days, before the 19:00 stop (the nightly backup: nothing is written while the server is stopped), and writes to `trainee-<id>-citycare-s3-backup1/db/`. A lifecycle rule expires backups after 14 days. PROD only: DEV holds seed data that its deploy recreates, so it has no backup and no MinIO.
 - **Restore:** a scripted restore, rehearsed by dropping a database and restoring it, timed. I state the **RTO** and **RPO** from the measurements.
 - **Failure drills:** delete a service pod, kill RabbitMQ, restart the node, and stop and start the EC2 instance. For each I record the recovery time.
 - **Daily stop and start:** the server stops every evening and starts every morning by schedule. **EventBridge Scheduler** calls `ec2:StartInstances` and `ec2:StopInstances` directly, so no Lambda is needed. The platform must come back healthy by itself, and I verify that the next day.

@@ -167,6 +167,7 @@ In PROD the same rule sends the same message through SNS (`[CityCare PROD][alert
 | `DBExporterDown` | warning | an exporter cannot be scraped for 5 min | `mysql_up`/`Access denied` row in *Troubleshooting* |
 | `HighErrorRate` | warning | more than 5 % 5xx for 10 min (services with ≥ 0.05 req/s) | Loki `{app="<job>", level="error"}`, then follow a `request_id` |
 | `HighLatency` | warning | p95 above 0.5 s for 10 min (same traffic guard) | *Latency p95 by route*, CPU throttling, database panels |
+| `BackupFailed` | warning | PROD: the last scheduled `db-backup` run has not succeeded 25 min after it started (or it never succeeded) | `kubectl -n citycare-prod logs job/<latest db-backup job> --all-containers`; then run one by hand (`k3s/prod/README.md`, "Backups") |
 | `RabbitMQBacklog` | warning | more than 100 ready messages for 10 min | *Events consumed* of the consumers, their logs |
 | `RabbitMQNoConsumers` | warning | 0 consumers for 5 min | are the consuming services running? their RabbitMQ connection logs |
 | `EventsDropped` | warning | a consumer gave up on an event in the last 15 min | Loki `{app="<job>"} \|= "dropped"` |

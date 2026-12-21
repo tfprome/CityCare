@@ -109,7 +109,7 @@ Estimates assume 8 working hours a day. Week 2 is fully booked (40 of 40 hours),
 │       └── 3.4.2  Checkpoint 3 review with client
 ├── 4  Week 4 · Ready for handover  (30.5 h)
 │   ├── 4.1  Backups and recovery  (8 h)
-│   │   ├── 4.1.1  Backup CronJobs: mysqldump and mongodump to S3/MinIO
+│   │   ├── 4.1.1  Backup CronJobs: mysqldump and mongodump to S3
 │   │   ├── 4.1.2  Restore script and rehearsal; state RTO and RPO
 │   │   └── 4.1.3  Failure drills: kill pod, RabbitMQ, drain node
 │   ├── 4.2  Security hardening  (6.5 h)
@@ -327,7 +327,7 @@ Data protected and failures rehearsed.
 
 | WBS | Task | Dates | Hours | Priority | Must-have | Done when |
 |---|---|---|---:|---|---|---|
-| 4.1.1 | **Backup CronJobs: mysqldump and mongodump to S3/MinIO**<br>Lifecycle rules on the bucket. | Mon 21 Dec | 3 | Urgent | 6 | Backups listed in bucket |
+| 4.1.1 | **Backup CronJobs: mysqldump and mongodump to S3**<br>Lifecycle rules on the bucket. PROD only (DEV data is seed data; MinIO dropped). | Mon 21 Dec | 3 | Urgent | 6 | Backups listed in bucket |
 | 4.1.2 | **Restore script and rehearsal; state RTO and RPO**<br>Drop a DB, restore, time it. | Mon 21 Dec | 2.5 | Urgent | 6 | Measured RTO/RPO recorded |
 | 4.1.3 | **Failure drills: kill pod, RabbitMQ, drain node**<br>Record recovery time for each. | Tue 22 Dec | 2.5 | High | 6 | Drill results table |
 

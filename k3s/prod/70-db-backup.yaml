@@ -1,0 +1,202 @@
+# db-backup: MySQL and MongoDB dumps to S3 every working day (#661115, BR-06.1, Tech Spec 4.12).
+#
+# When: 18:30 Asia/Dhaka, Monday to Friday. The server stops at 19:00 and runs no workload at night or
+# at weekends, so this is the "nightly" backup: it holds everything written that day (RPO: one working
+# day, BR-06.3 asks for 24 h at most). A day the server is stopped before 18:30 has no backup.
+#
+# What: one folder per run, s3://trainee-30256-citycare-s3-backup1/db/<YYYY-MM-DD>/<HHMMSS>/
+#   mysql.sql.gz                        mysqldump --single-transaction of hcm_appointments and hcm_billing
+#   mongo-<db>.archive.gz               mongodump --archive --gzip of hcm_auth, hcm_patients, hcm_notifications
+#   SHA256SUMS                          checksums, checked again before a restore
+#   backup.txt                          start and end time, job, tool versions, file sizes
+# The bucket expires everything after 14 days (infra/terraform/persistent/backup.tf), so the cost stays flat.
+# Database users and roles are not in the dumps: the init scripts and deploy.sh create them.
+#
+# How: two init containers dump into an emptyDir with the database images already on the node (no new
+# image to pull), then the aws-cli container checks and uploads. Each dump runs as the read-only database
+# user "backup", which deploy.sh creates or updates on every run (password: SSM backup-db-password).
+#
+# AWS access: like the health alert, the pod uses the node role (IMDSv2) only to assume role-backup,
+# which may only read, write and list under db/ in the backup bucket. deploy.sh fills in BACKUP_ROLE_ARN.
+#
+# Run one now:   kubectl -n citycare-prod create job --from=cronjob/db-backup db-backup-manual-$(date +%s)
+# Its log:       kubectl -n citycare-prod logs job/<name> -c upload        (and -c dump-mysql, -c dump-mongo)
+# List backups:  aws s3 ls s3://trainee-30256-citycare-s3-backup1/db/ --recursive
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: db-backup
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/part-of: citycare, environment: prod }
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-backup-script
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  dump-mysql.sh: |
+    #!/bin/bash
+    # Consistent dump without locking the tables (InnoDB). The password is passed in the environment,
+    # never on the command line. "Dump completed" is the last line only when mysqldump finished.
+    set -euo pipefail
+    date -Is > /backup/started-at
+    echo "$(date -Is) mysqldump: $MYSQL_DATABASES"
+    # shellcheck disable=SC2086 # the database list is split on purpose
+    MYSQL_PWD="$BACKUP_DB_PASSWORD" mysqldump -h mysql -P 3306 -u backup \
+      --single-transaction --quick --routines --events --triggers \
+      --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 \
+      --databases $MYSQL_DATABASES | gzip -6 > /backup/mysql.sql.gz
+    gzip -t /backup/mysql.sql.gz
+    zcat /backup/mysql.sql.gz | tail -n 1 | grep -q '^-- Dump completed' \
+      || { echo "ERROR: mysqldump output is incomplete" >&2; exit 1; }
+    mysqldump --version > /backup/mysqldump.version
+    echo "$(date -Is) mysql ok: $(stat -c %s /backup/mysql.sql.gz) bytes"
+  dump-mongo.sh: |
+    #!/bin/bash
+    # One archive per database, so one database can be restored alone. The password goes in a config
+    # file in the pod's /tmp (emptyDir), not on the command line.
+    set -euo pipefail
+    umask 077
+    printf "password: '%s'\n" "$BACKUP_DB_PASSWORD" > /tmp/mongo-auth.yaml
+    for db in $MONGO_DATABASES; do
+      echo "$(date -Is) mongodump: $db"
+      mongodump --host mongo --port 27017 --username backup --authenticationDatabase admin \
+        --config /tmp/mongo-auth.yaml --db "$db" --archive="/backup/mongo-$db.archive.gz" --gzip --quiet
+      gzip -t "/backup/mongo-$db.archive.gz"
+      echo "$(date -Is) $db ok: $(stat -c %s "/backup/mongo-$db.archive.gz") bytes"
+    done
+    rm -f /tmp/mongo-auth.yaml
+    mongodump --version | head -n 1 > /backup/mongodump.version
+  upload.sh: |
+    #!/bin/bash
+    # Checks, writes SHA256SUMS and backup.txt, uploads the folder, and lists what is in S3 as evidence.
+    set -euo pipefail
+    cd /backup
+    started=$(cat started-at)
+    files=(mysql.sql.gz)
+    for db in $MONGO_DATABASES; do files+=("mongo-$db.archive.gz"); done
+    for f in "${files[@]}"; do
+      [ -s "$f" ] || { echo "ERROR: $f is missing or empty" >&2; exit 1; }
+    done
+    sha256sum "${files[@]}" > SHA256SUMS
+    {
+      echo "started:   $started"
+      echo "finished:  $(date -Is)"
+      echo "job:       $JOB_NAME"
+      echo "mysql:     $MYSQL_DATABASES ($(cat mysqldump.version))"
+      echo "mongo:     $MONGO_DATABASES ($(cat mongodump.version))"
+      echo "files:"
+      for f in "${files[@]}"; do printf '  %-36s %12s bytes\n' "$f" "$(stat -c %s "$f")"; done
+    } > backup.txt
+    cat backup.txt
+
+    # role-backup, assumed with the node role from IMDS. Config is written to the emptyDir HOME.
+    mkdir -p "$HOME/.aws"
+    printf '[default]\nrole_arn = %s\ncredential_source = Ec2InstanceMetadata\nregion = %s\n' \
+      "$BACKUP_ROLE_ARN" "$AWS_REGION" > "$HOME/.aws/config"
+
+    # The folder is named after the start of the dump: that is the point in time it restores to.
+    dest="s3://$BACKUP_BUCKET/db/$(date -d "$started" +%Y-%m-%d)/$(date -d "$started" +%H%M%S)/"
+    for f in "${files[@]}" SHA256SUMS backup.txt; do
+      aws s3 cp --no-progress --only-show-errors "$f" "$dest$f"
+    done
+    echo "$(date -Is) uploaded to $dest"
+    aws s3 ls "$dest"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: db-backup
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  schedule: "30 18 * * 1-5"
+  timeZone: Asia/Dhaka
+  concurrencyPolicy: Forbid
+  # A run missed by more than 20 minutes (the node was down at 18:30) is skipped, not started next morning.
+  startingDeadlineSeconds: 1200
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1200
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/part-of: citycare, environment: prod }
+        spec:
+          serviceAccountName: db-backup
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            - name: dump-mysql
+              image: mysql:8.4
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/dump-mysql.sh"]
+              env:
+                - { name: MYSQL_DATABASES, value: "hcm_appointments hcm_billing" }
+                - name: BACKUP_DB_PASSWORD
+                  valueFrom: { secretKeyRef: { name: db-backup, key: BACKUP_DB_PASSWORD } }
+                - { name: HOME, value: /tmp }
+                - { name: TZ, value: Asia/Dhaka }
+              securityContext: &hardened
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts: &mounts
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: backup, mountPath: /backup }
+                - { name: tmp, mountPath: /tmp }
+              resources:
+                requests: { cpu: 20m, memory: 64Mi }
+                limits: { cpu: 500m, memory: 256Mi }
+            - name: dump-mongo
+              image: mongo:7
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/dump-mongo.sh"]
+              env:
+                - { name: MONGO_DATABASES, value: "hcm_auth hcm_patients hcm_notifications" }
+                - name: BACKUP_DB_PASSWORD
+                  valueFrom: { secretKeyRef: { name: db-backup, key: BACKUP_DB_PASSWORD } }
+                - { name: HOME, value: /tmp }
+                - { name: TZ, value: Asia/Dhaka }
+              securityContext: *hardened
+              volumeMounts: *mounts
+              resources:
+                requests: { cpu: 20m, memory: 64Mi }
+                limits: { cpu: 500m, memory: 256Mi }
+          containers:
+            - name: upload
+              image: amazon/aws-cli:2.43.5
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/upload.sh"]
+              env:
+                - { name: MONGO_DATABASES, value: "hcm_auth hcm_patients hcm_notifications" }
+                - { name: MYSQL_DATABASES, value: "hcm_appointments hcm_billing" }
+                - { name: BACKUP_BUCKET, value: trainee-30256-citycare-s3-backup1 }
+                - { name: BACKUP_ROLE_ARN, value: "BACKUP_ROLE_ARN" }
+                - { name: AWS_REGION, value: us-east-1 }
+                - name: JOB_NAME
+                  valueFrom: { fieldRef: { fieldPath: "metadata.labels['job-name']" } }
+                - { name: HOME, value: /tmp }
+                - { name: TZ, value: Asia/Dhaka }
+              securityContext: *hardened
+              volumeMounts: *mounts
+              resources:
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 192Mi }
+          volumes:
+            - name: script
+              configMap: { name: db-backup-script }
+            - name: backup
+              emptyDir: { sizeLimit: 1Gi }
+            - name: tmp
+              emptyDir: { sizeLimit: 32Mi }

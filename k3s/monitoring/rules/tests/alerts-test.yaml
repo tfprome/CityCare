@@ -202,3 +202,60 @@ tests:
               summary: "Disk /var/lib/citycare-data has 4.0 % free"
               description: "Less than 15 % free for 10 minutes. / holds images, Prometheus and Loki; /var/lib/citycare-data holds the databases."
               runbook: k3s/monitoring/README.md#alert-reference
+
+  # The 18:30 backup run failed: last schedule (1000 s) is newer than the last success (500 s).
+  # Pending until 25 minutes, then firing.
+  - name: BackupFailed fires when the last scheduled backup did not succeed
+    interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '1000x70'
+      - series: 'kube_cronjob_status_last_successful_time{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '500x70'
+      - series: 'kube_cronjob_created{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '100x70'
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: BackupFailed
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: BackupFailed
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: citycare-prod, cronjob: db-backup, job: db-backup }
+            exp_annotations:
+              summary: "The last database backup in citycare-prod did not succeed"
+              description: "No db-backup run has succeeded since the last scheduled one: today's dump is not in S3. Logs: kubectl -n citycare-prod logs job/<latest db-backup job> --all-containers."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  # A run that succeeds a few minutes after it was scheduled never fires.
+  - name: BackupFailed stays quiet when the backup succeeds
+    interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '1000x70'
+      - series: 'kube_cronjob_status_last_successful_time{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '500x6 1180x63'
+      - series: 'kube_cronjob_created{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '100x70'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: BackupFailed
+        exp_alerts: []
+
+  # Created, scheduled, never succeeded (no last_successful_time series yet): fires too.
+  - name: BackupFailed fires when the backup has never succeeded
+    interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '1000x70'
+      - series: 'kube_cronjob_created{namespace="citycare-prod", cronjob="db-backup", job="kube-state-metrics"}'
+        values: '100x70'
+    alert_rule_test:
+      - eval_time: 26m
+        alertname: BackupFailed
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: citycare-prod, cronjob: db-backup, job: db-backup }
+            exp_annotations:
+              summary: "The last database backup in citycare-prod did not succeed"
+              description: "No db-backup run has succeeded since the last scheduled one: today's dump is not in S3. Logs: kubectl -n citycare-prod logs job/<latest db-backup job> --all-containers."
+              runbook: k3s/monitoring/README.md#alert-reference

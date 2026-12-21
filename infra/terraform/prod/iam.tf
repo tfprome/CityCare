@@ -3,7 +3,8 @@
 #
 #   role-node       the EC2 instance: SSM agent, ECR pulls, SSM parameters, assume backup/export,
 #                   and the PROD deploy that Jenkins runs on it through SSM Run Command (k3s/prod/node-run.sh)
-#   role-backup     backup CronJob (assumed from the node role; k3s has no IRSA): write backups
+#   role-backup     backup CronJob (assumed from the node role; k3s has no IRSA): read, write and list
+#                   db/ in the backup bucket only (the bucket also holds the kubeconfig and CI files)
 #   role-export     extract CronJob (assumed from the node role): write raw files, read the Databricks token
 #   role-alert      health-alert CronJob (assumed from the node role): publish to the SNS alert topic
 #   role-scheduler  EventBridge Scheduler: start/stop the instance
@@ -131,16 +132,23 @@ resource "aws_iam_role" "backup" {
   tags = { Name = "${local.prefix}-role-backup" }
 }
 
+# Only under db/: the same bucket holds k3s/kubeconfig.yaml and ci/, which the backup must not touch.
+# GetObject is for the restore (#661116), which runs as this role too.
 data "aws_iam_policy_document" "backup" {
   statement {
-    sid       = "WriteBackups"
+    sid       = "ReadWriteBackups"
     actions   = ["s3:PutObject", "s3:GetObject"]
-    resources = ["${local.persistent.backup_bucket_arn}/*"]
+    resources = ["${local.persistent.backup_bucket_arn}/db/*"]
   }
   statement {
     sid       = "ListBackups"
     actions   = ["s3:ListBucket"]
     resources = [local.persistent.backup_bucket_arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["db/", "db/*"]
+    }
   }
 }
 

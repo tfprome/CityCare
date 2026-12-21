@@ -11,7 +11,7 @@ The files mirror `k3s/dev` one for one. The differences are listed in [DEV vs PR
 Do these once, in order (details in `infra/terraform/README.md`):
 
 1. `infra/terraform/bootstrap` and `infra/terraform/persistent`: `terraform apply`. This creates the ECR repos, the data volume and the SNS topic.
-2. `infra/scripts/prod-secrets.sh`: creates the 13 SecureStrings under `/trainee-30256/citycare/`. Run it again after an upgrade: it adds only the missing ones (17 Dec: the two exporter passwords and the Grafana password).
+2. `infra/scripts/prod-secrets.sh`: creates the 14 SecureStrings under `/trainee-30256/citycare/`. Run it again after an upgrade: it adds only the missing ones (17 Dec: the two exporter passwords and the Grafana password; 21 Dec: `backup-db-password`, which `deploy.sh` now requires).
 3. `infra/terraform/prod`: `terraform apply`. `user_data` installs k3s and mounts the data volume.
 4. Push the images to ECR with one commit SHA as the tag. Jenkins does this after approval. By hand:
    ```bash
@@ -98,8 +98,9 @@ The kubeconfig is the k3s admin credential. The trainee IAM user may not use SSM
 | `45-hpa.yaml` | Autoscaling for api-gateway and appointment-service: 1 to 2 pods at 70% CPU. |
 | `50-network-policies.yaml` | Denies all traffic by default, then opens one rule for each path the app uses. |
 | `60-health-alert.yaml` | CronJob: checks `/api/health` every 5 minutes and emails through SNS when the state changes. |
+| `70-db-backup.yaml` | CronJob: `mysqldump` and `mongodump` to S3 at 18:30 on working days (see [Backups](#backups)). `deploy.sh` creates or updates its read-only `backup` users on every run. |
 
-Images appear in the manifests as `citycare-prod/<app>`. `deploy.sh` replaces that with `…/trainee-30256-citycare-ecr-<app>@sha256:<digest>`. The alert ARNs (`ALERT_ROLE_ARN`, `SNS_TOPIC_ARN`) are filled in from `terraform output`.
+Images appear in the manifests as `citycare-prod/<app>`. `deploy.sh` replaces that with `…/trainee-30256-citycare-ecr-<app>@sha256:<digest>`. The role and topic ARNs (`ALERT_ROLE_ARN`, `SNS_TOPIC_ARN`, `BACKUP_ROLE_ARN`) are filled in from `terraform output`.
 
 ## DEV vs PROD
 
@@ -111,11 +112,12 @@ Images appear in the manifests as `citycare-prod/<app>`. `deploy.sh` replaces th
 | Database storage | k3s `local-path` volumes | static PVs on the persistent EBS volume, `Retain` |
 | Replicas | fixed at 1 | api-gateway and appointment-service: HPA 1–2 |
 | Health alert | none | `60-health-alert.yaml` → SNS email |
+| Backups | none (seed data, recreated by `deploy.sh`) | `70-db-backup.yaml` → S3, every working day |
 | Node settings | — | `NODE_ENV=production`; databases get 60 s to shut down |
 
 ## How secrets work
 
-`deploy.sh` reads these SSM parameters (all `SecureString`, under `/trainee-30256/citycare/`): `mongo-root-password`, `auth-db-password`, `patient-db-password`, `notification-db-password`, `mysql-root-password`, `appointment-db-password`, `billing-db-password`, `rabbitmq-password`, `jwt-secret`, `internal-api-key`, `mysql-exporter-password` and `mongo-exporter-password`. It writes them into the same Secrets as DEV: `mongo-admin`, `mysql-admin`, `rabbitmq`, `app-shared`, `db-exporters`, and one Secret per service with only that service's own DB user and the broker URL. `grafana-admin-password` is read by `k3s/monitoring/deploy.sh prod`.
+`deploy.sh` reads these SSM parameters (all `SecureString`, under `/trainee-30256/citycare/`): `mongo-root-password`, `auth-db-password`, `patient-db-password`, `notification-db-password`, `mysql-root-password`, `appointment-db-password`, `billing-db-password`, `rabbitmq-password`, `jwt-secret`, `internal-api-key`, `mysql-exporter-password`, `mongo-exporter-password` and `backup-db-password`. It writes them into the same Secrets as DEV: `mongo-admin`, `mysql-admin`, `rabbitmq`, `app-shared`, `db-exporters`, plus `db-backup` (PROD only), and one Secret per service with only that service's own DB user and the broker URL. `grafana-admin-password` is read by `k3s/monitoring/deploy.sh prod`.
 
 - Values only live in shell variables and pipes. They are never printed, never put on a command line and never written to disk.
 - SSM is the source of truth, so the Secrets are rebuilt on every run. A missing parameter stops the deploy.
@@ -160,6 +162,29 @@ MongoDB, MySQL and RabbitMQ write to `/var/lib/citycare-data/{mongo,mysql,rabbit
 - **Test it:** `kubectl -n citycare-prod scale deploy/auth-service --replicas=0`. An email arrives within about 5 minutes. Scale it back to 1 and a "RECOVERED" email follows.
 - Logs: `kubectl -n citycare-prod logs job/<latest health-alert job>`. Run one now: `kubectl -n citycare-prod create job --from=cronjob/health-alert health-alert-manual`.
 
+## Backups
+
+`70-db-backup.yaml` dumps both databases at **18:30 Asia/Dhaka, Monday to Friday**, half an hour before the server stops. Nothing is written while it is stopped, so this is the nightly backup: at most one working day of data can be lost (RPO; BR-06.3 asks for ≤ 24 h).
+
+- **What is in each run:** `s3://trainee-30256-citycare-s3-backup1/db/<YYYY-MM-DD>/<HHMMSS>/` holds:
+  - `mysql.sql.gz`: `hcm_appointments` and `hcm_billing`, one consistent `--single-transaction` dump;
+  - `mongo-<db>.archive.gz`: `hcm_auth`, `hcm_patients` and `hcm_notifications`, one archive each;
+  - `SHA256SUMS` and `backup.txt` (times, job, tool versions, sizes).
+- **Retention:** the bucket expires files after 14 days.
+- **Least privilege:**
+  - The dumps run as the database user `backup`. In MySQL it has SELECT, SHOW VIEW, TRIGGER, LOCK TABLES and EVENT on the two app databases, plus SHOW_ROUTINE. In MongoDB it has the built-in `backup` role. It cannot write.
+  - The pod uses the node role only to assume `role-backup`, which may read, write and list only under `db/`. The kubeconfig and the CI files in the same bucket are out of its reach.
+- **Not in the dumps:** database users and roles. The init scripts and `deploy.sh` create them. A day the server is stopped before 18:30 has no backup.
+- **Alert:** `BackupFailed` (warning, `k3s/monitoring/rules/alerts.yaml`) fires 25 minutes after a scheduled run that did not succeed, before the 19:00 stop.
+- **Check:**
+  ```bash
+  kubectl -n citycare-prod get cronjob db-backup                      # LAST SCHEDULE, LAST SUCCESSFUL
+  kubectl -n citycare-prod create job --from=cronjob/db-backup db-backup-manual-$(date +%s)   # run one now
+  kubectl -n citycare-prod logs job/<name> --all-containers           # dump sizes, then the S3 listing
+  aws s3 ls s3://trainee-30256-citycare-s3-backup1/db/ --recursive    # what is stored
+  ```
+- **Restore:** see #661116 (restore script and rehearsal).
+
 ## Checking it works
 
 ```bash
@@ -187,4 +212,4 @@ kubectl -n citycare-prod get hpa                  # targets show CPU %, not <unk
 - **No HTTPS certificate:** no domain or certificate may be bought, so 443 serves Traefik's self-signed certificate.
 - **Frontend runs as root:** this is the stock nginx image, as in DEV. It runs with a read-only filesystem and only the capabilities nginx needs.
 - **Egress is not restricted:** only incoming traffic is restricted.
-- **Not here yet:** the backup and data-extract CronJobs (WBS week 4). They will be added as `70-`/`71-` files.
+- **Not here yet:** the data-extract CronJob (WBS week 4).
