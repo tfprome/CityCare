@@ -28,9 +28,6 @@ async function main() {
     healthRoutes('appointment-service', {
       mysql: () => db.pool.query('SELECT 1'),
       rabbitmq: () => { if (!events.isConnected()) throw new Error('not connected'); },
-      // rollback drill #660905: DRILL_FAIL_HEALTH is set only in the PROD ConfigMap, so DEV passes and PROD rolls back.
-      // (Not NODE_ENV: the Dockerfile sets NODE_ENV=production in every environment.)
-      drill: () => { if (process.env.DRILL_FAIL_HEALTH === 'on') throw new Error('rollback drill #660905: bad release'); },
     })
   );
   app.use('/doctors', require('./routes/doctors'));
