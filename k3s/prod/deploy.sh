@@ -21,11 +21,12 @@
 # Images: PROD runs <account>.dkr.ecr.<region>.amazonaws.com/trainee-<id>-citycare-ecr-<app>@sha256:<digest>,
 # the same build that passed DEV. The kubelet pulls with the node role (ecr-credential-provider).
 #
-# Instance ID and alert ARNs: from the env, else `terraform output`, else the naming rule (lib/access.sh).
+# Instance ID and role ARNs (alert, backup): from the env, else `terraform output`, else the naming rule
+# (lib/access.sh).
 # Needs: aws (v2) + session-manager-plugin, kubectl, curl; terraform is optional.
 # Env overrides: TRAINEE_ID (30256), AWS_REGION (us-east-1), PROD_K8S_PORT (16443),
 #   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod),
-#   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN.
+#   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN, BACKUP_ROLE_ARN.
 set -euo pipefail
 cd "$(dirname "$0")"
 # shellcheck source=lib/access.sh
@@ -38,7 +39,7 @@ STATEFULSETS=(mongo mysql rabbitmq)
 TAG=""
 ONLY=""
 
-usage() { sed -n '2,24p' "$0"; }
+usage() { sed -n '2,25p' "$0"; }
 while (($#)); do
   case "$1" in
     --tag) TAG=${2:-}; shift 2 ;;
@@ -100,9 +101,10 @@ for app in "${APPS[@]}"; do
   fi
 done
 
-# Applies manifests, filling in the images and the alert ARNs.
+# Applies manifests, filling in the images and the role and topic ARNs.
 apply() {
-  local expr=(-e "s#value: \"ALERT_ROLE_ARN\"#value: \"${ALERT_ROLE_ARN}\"#" -e "s#value: \"SNS_TOPIC_ARN\"#value: \"${SNS_TOPIC_ARN}\"#")
+  local expr=(-e "s#value: \"ALERT_ROLE_ARN\"#value: \"${ALERT_ROLE_ARN}\"#" -e "s#value: \"SNS_TOPIC_ARN\"#value: \"${SNS_TOPIC_ARN}\"#"
+              -e "s#value: \"BACKUP_ROLE_ARN\"#value: \"${BACKUP_ROLE_ARN}\"#")
   for app in "${APPS[@]}"; do expr+=(-e "s#image: citycare-prod/${app}\$#image: ${IMAGE[$app]}#"); done
   for f in "$@"; do sed "${expr[@]}" "$f" | kubectl apply -f -; done
 }
@@ -123,7 +125,7 @@ done
 step "Secrets from SSM Parameter Store ($PARAM_PATH)"
 names=(mongo-root-password auth-db-password patient-db-password notification-db-password
        mysql-root-password appointment-db-password billing-db-password rabbitmq-password
-       jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password)
+       jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password backup-db-password)
 declare -A S
 # GetParameters takes at most 10 names per call, so fetch in batches. A failed call stops here with the
 # AWS error, instead of every parameter looking "missing" below.
@@ -158,6 +160,7 @@ printf '%s\n' "RABBITMQ_DEFAULT_USER=hcm" "RABBITMQ_DEFAULT_PASS=${S[rabbitmq-pa
 printf '%s\n' "JWT_SECRET=${S[jwt-secret]}" "INTERNAL_API_KEY=${S[internal-api-key]}" | put_secret app-shared
 printf '%s\n' "MYSQL_EXPORTER_PASSWORD=${S[mysql-exporter-password]}" "MONGO_EXPORTER_PASSWORD=${S[mongo-exporter-password]}" \
   | put_secret db-exporters
+printf '%s\n' "BACKUP_DB_PASSWORD=${S[backup-db-password]}" | put_secret db-backup
 
 # Per-service secrets: each service gets only its own database user and the broker URL.
 amqp="amqp://hcm:${S[rabbitmq-password]}@rabbitmq:5672"
@@ -169,8 +172,9 @@ printf '%s\n' "MONGO_URI=$(mongo_uri patient_svc patient-db-password hcm_patient
 printf '%s\n' "MONGO_URI=$(mongo_uri notification_svc notification-db-password hcm_notifications)" "RABBITMQ_URL=$amqp" | put_secret notification-service
 printf '%s\n' "MYSQL_URI=$(mysql_uri appointment_svc appointment-db-password hcm_appointments)" "RABBITMQ_URL=$amqp" | put_secret appointment-service
 printf '%s\n' "MYSQL_URI=$(mysql_uri billing_svc billing-db-password hcm_billing)" "RABBITMQ_URL=$amqp" | put_secret billing-service
-# Kept until the exporters' database users are set (step 6), then dropped too.
+# Kept until the exporters' and the backup's database users are set (step 6), then dropped too.
 declare -A EXPORTER=([mysql]=${S[mysql-exporter-password]} [mongo]=${S[mongo-exporter-password]})
+BACKUP_DB_PASSWORD=${S[backup-db-password]}
 unset amqp S
 
 # ---------------------------------------------------------------- 6. infrastructure
@@ -202,6 +206,30 @@ printf '%s\n' \
 echo "mongo   exporter user ok"
 unset EXPORTER
 apply 14-db-exporters.yaml
+
+# The backup's read-only users (70-db-backup.yaml), the same way. MySQL: what mysqldump needs for a
+# consistent dump of the two app databases, nothing more. MongoDB: the built-in "backup" role.
+step "Database backup users and backup CronJob"
+printf '%s\n' \
+  "CREATE USER IF NOT EXISTS 'backup'@'%' IDENTIFIED BY '${BACKUP_DB_PASSWORD}' WITH MAX_USER_CONNECTIONS 2;" \
+  "ALTER USER 'backup'@'%' IDENTIFIED BY '${BACKUP_DB_PASSWORD}' WITH MAX_USER_CONNECTIONS 2;" \
+  "GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, EVENT ON hcm_appointments.* TO 'backup'@'%';" \
+  "GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, EVENT ON hcm_billing.* TO 'backup'@'%';" \
+  "GRANT SHOW_ROUTINE ON *.* TO 'backup'@'%';" \
+  | kubectl -n "$NS" exec -i mysql-0 -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 --protocol=TCP' \
+  || die "could not create the MySQL backup user"
+echo "mysql   backup user ok"
+printf '%s\n' \
+  "const pwd = '${BACKUP_DB_PASSWORD}';" \
+  "const admin = connect('mongodb://127.0.0.1:27017/admin');" \
+  "admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD);" \
+  "const roles = [{ role: 'backup', db: 'admin' }];" \
+  "if (admin.getUser('backup')) admin.updateUser('backup', { pwd, roles }); else admin.createUser({ user: 'backup', pwd, roles });" \
+  | kubectl -n "$NS" exec -i mongo-0 -c mongo -- mongosh --quiet --nodb --norc --file /dev/stdin \
+  || die "could not create the MongoDB backup user"
+echo "mongo   backup user ok"
+unset BACKUP_DB_PASSWORD
+apply 70-db-backup.yaml
 
 # ---------------------------------------------------------------- 7. applications
 step "Applications, ingress, autoscaling, network policies and health alert"

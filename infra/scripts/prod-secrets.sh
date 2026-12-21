@@ -46,6 +46,7 @@ SECRETS=(
   internal-api-key:32
   mysql-exporter-password:24
   mongo-exporter-password:24
+  backup-db-password:24
   grafana-admin-password:16
 )
 # Not generated here: databricks-token (comes from Databricks; put it in by hand, see data/scripts/extract.sh).

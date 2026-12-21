@@ -78,7 +78,7 @@ These constraints shaped every choice below. They come from the AWS guideline, t
 | Secrets | Generated in DEV; AWS SSM Parameter Store in PROD | — |
 | Security scanning | Trivy, gitleaks | — |
 | Monitoring | Prometheus, Grafana, Alertmanager, Loki (monitoring VM); CloudWatch alarm + in-cluster health-alert CronJob + SNS (backstop) | — |
-| Backups | CronJob with `mysqldump` and `mongodump` → S3 (MinIO in DEV) | — |
+| Backups | CronJob with `mysqldump` and `mongodump` → S3 (PROD only) | — |
 | Data platform | S3 raw → Databricks Free Edition (Unity Catalog Volume, Asset Bundles, Delta) | Databricks CLI ≥ 1.0 |
 | Cost control | EventBridge Scheduler stop/start, Cost Explorer, Infracost | — |
 
@@ -228,10 +228,10 @@ The data bucket lives in a separate **persistent** stack (`infra/terraform/persi
 
 | | |
 |---|---|
-| **Decision** | A nightly Kubernetes CronJob runs `mysqldump` and `mongodump` and writes compressed files to the S3 backup bucket, which expires them after 14 days. DEV writes to **MinIO**. Restore is a script, rehearsed and timed |
+| **Decision** | A nightly Kubernetes CronJob runs `mysqldump` and `mongodump` and writes compressed files to the S3 backup bucket, which expires them after 14 days. It runs at 18:30 on working days, before the 19:00 stop, as read-only database users and `role-backup` (only `db/` in the bucket). PROD only: DEV data is seed data. Restore is a script, rehearsed and timed |
 | **Alternatives** | EBS snapshots; AWS Backup |
 | **Why** | Logical dumps can be restored into a fresh database on any machine, including after a full rebuild. Snapshots restore only the whole disk |
-| **Benefits** | Proven restore with a measured **RTO and RPO** (must-have 6) · MinIO speaks the S3 API, so the same job works in DEV · the lifecycle rule keeps cost flat |
+| **Benefits** | Proven restore with a measured **RTO and RPO** (must-have 6) · no new image (the database images hold the dump tools) · the lifecycle rule keeps cost flat |
 | **Trade-offs** | Data written between the last backup and a failure can be lost (RPO up to one day). This is stated, measured and accepted for this project |
 
 ### 4.13 Data platform: S3 raw → Databricks

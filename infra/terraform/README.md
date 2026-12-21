@@ -62,7 +62,7 @@ The secrets are **not** Terraform resources, but they are created from code: eve
 | Admin / deploy | `kubectl` → SSM port-forward → k3s API on `127.0.0.1:6443` | your IAM user; no open port |
 | User traffic | `allowed_ingress_cidrs` (office IP while building) → SG 80/443 → Traefik → services | — |
 | App data | services → MongoDB / MySQL / RabbitMQ → EBS data volume | per-service DB users from SSM |
-| Backups | backup CronJob → S3 gateway endpoint → `s3-backup` | `role-backup`, assumed from the node role |
+| Backups | backup CronJob (`k3s/prod/70-db-backup.yaml`) → S3 gateway endpoint → `s3-backup1/db/` | `role-backup`, assumed from the node role; read, write and list under `db/` only |
 | Business data | export CronJob → `s3-data-raw` → Databricks Volume | `role-export` (PutObject only + token) |
 | Alerts | status-check alarm → SNS (server dead); health-alert CronJob → Traefik `/api/health` → SNS (app dead); monitoring VM for everything else | CloudWatch; `role-alert`, assumed from the node role |
 | Cost | Scheduler stops the server at night | `role-scheduler` |

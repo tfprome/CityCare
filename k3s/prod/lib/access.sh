@@ -2,7 +2,7 @@
 # Shared access to the PROD k3s node. Sourced by k3s/prod/deploy.sh and ci/scripts/deploy-prod.sh,
 # so one tunnel can stay open across deploy, smoke test and rollback.
 #
-#   prod_resolve              sets ACCOUNT_ID, REGISTRY, INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN
+#   prod_resolve              sets ACCOUNT_ID, REGISTRY, INSTANCE_ID, ALERT_ROLE_ARN, BACKUP_ROLE_ARN, SNS_TOPIC_ARN
 #   prod_open_tunnel          SSM port-forward of the k3s API to 127.0.0.1:$PROD_K8S_PORT (reuses an open one)
 #   prod_kubeconfig           downloads $PROD_KUBECONFIG from S3, exports KUBECONFIG and checks kubectl
 #   prod_close_tunnel         closes the tunnel, only if prod_open_tunnel opened it
@@ -14,7 +14,7 @@
 # node role, and the instance ID and public IP come from the instance metadata (IMDSv2).
 #
 # Where the values come from, in this order:
-#   1. the environment (INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN), for example set by Jenkins;
+#   1. the environment (INSTANCE_ID, ALERT_ROLE_ARN, BACKUP_ROLE_ARN, SNS_TOPIC_ARN), for example set by Jenkins;
 #   2. `terraform output` in infra/terraform/prod (the engineer's PC);
 #   3. the naming rule trainee-<id>-citycare-<type>-<role> (the Jenkins VM has no Terraform).
 #      The AWS guardrails enforce that rule, so it always names the real resources.
@@ -60,6 +60,7 @@ prod_resolve() {
     REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
     INSTANCE_ID=${INSTANCE_ID:-$(_prod_imds instance-id)} || _prod_die "could not read the instance ID from IMDS"
     ALERT_ROLE_ARN=${ALERT_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-alert}
+    BACKUP_ROLE_ARN=${BACKUP_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-backup}
     SNS_TOPIC_ARN=${SNS_TOPIC_ARN:-arn:aws:sns:${AWS_REGION}:${ACCOUNT_ID}:${PREFIX}-sns-alerts}
     echo "account $ACCOUNT_ID, region $AWS_REGION, instance $INSTANCE_ID; running on the node"
     return 0
@@ -72,13 +73,14 @@ prod_resolve() {
   REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
   local source=env
-  if [[ -z ${INSTANCE_ID:-} || -z ${ALERT_ROLE_ARN:-} || -z ${SNS_TOPIC_ARN:-} ]]; then
+  if [[ -z ${INSTANCE_ID:-} || -z ${ALERT_ROLE_ARN:-} || -z ${SNS_TOPIC_ARN:-} || -z ${BACKUP_ROLE_ARN:-} ]]; then
     source=terraform
     INSTANCE_ID=${INSTANCE_ID:-$(_prod_tf_out instance_id)}
     ALERT_ROLE_ARN=${ALERT_ROLE_ARN:-$(_prod_tf_out alert_role_arn)}
+    BACKUP_ROLE_ARN=${BACKUP_ROLE_ARN:-$(_prod_tf_out backup_role_arn)}
     SNS_TOPIC_ARN=${SNS_TOPIC_ARN:-$(_prod_tf_out sns_topic_arn)}
   fi
-  if [[ -z $INSTANCE_ID || -z $ALERT_ROLE_ARN || -z $SNS_TOPIC_ARN ]]; then
+  if [[ -z $INSTANCE_ID || -z $ALERT_ROLE_ARN || -z $SNS_TOPIC_ARN || -z $BACKUP_ROLE_ARN ]]; then
     source="naming rule"
     if [[ -z $INSTANCE_ID ]]; then
       local ids
@@ -92,6 +94,7 @@ prod_resolve() {
       INSTANCE_ID=${ids_arr[0]}
     fi
     ALERT_ROLE_ARN=${ALERT_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-alert}
+    BACKUP_ROLE_ARN=${BACKUP_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-backup}
     SNS_TOPIC_ARN=${SNS_TOPIC_ARN:-arn:aws:sns:${AWS_REGION}:${ACCOUNT_ID}:${PREFIX}-sns-alerts}
   fi
 

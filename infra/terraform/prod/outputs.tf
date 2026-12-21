@@ -22,6 +22,11 @@ output "alert_role_arn" {
   value = aws_iam_role.alert.arn
 }
 
+output "backup_role_arn" {
+  description = "Role of the db-backup CronJob (k3s/prod/70-db-backup.yaml); deploy.sh fills it in."
+  value       = aws_iam_role.backup.arn
+}
+
 output "sns_topic_arn" {
   value = local.persistent.sns_topic_arn
 }
