@@ -103,6 +103,36 @@ Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `
   Inside a service, without Docker: `npm ci && npm run lint && npm test` (Node), or
   `pip install -r requirements-dev.txt && ruff check . && pytest` (notification-service).
 
+## Rollback drill (DEV)
+
+`ci/scripts/rollback-drill.sh` proves that a bad release is rolled back without failed requests (WBS 3.2.5).
+New to it? Read the step-by-step guide [Docs/rollback-drill.md](../Docs/rollback-drill.md).
+To roll back a bad release through the real pipeline (DEV and PROD), measured with `ci/scripts/probe.sh` and
+`ci/scripts/release-snapshot.sh`, follow [Docs/rollback-pipeline-drill.md](../Docs/rollback-pipeline-drill.md) (#660905).
+It runs in the DEV VM:
+1. It starts read-only synthetic traffic: `GET /api/appointments` and `GET /api/doctors`, about 3 to 5 a second, through Traefik and the gateway.
+2. It releases an image of appointment-service that exits at start.
+3. It waits until `rollout status` times out, then runs `kubectl rollout undo` at once. The broken pod is recorded during the wait.
+4. It records:
+   - the error rate of the synthetic requests, overall and during the bad release
+   - the rollback time and the time to recover
+   - the Deployment image, the k3s digest and the Docker image ID before, during the failed release, and after
+
+```bash
+make drill-rollback                         # from WSL or Windows; same as:
+vagrant ssh -c 'cd /vagrant && bash ci/scripts/rollback-drill.sh'
+make drill-rollback DRILL_ARGS=--check      # preflight and image IDs only, changes nothing
+```
+
+**Evidence:** `reports/rollback-drill/<run id>/summary.md`. It has PASS/FAIL, a timeline, an error-rate table and an image table, ready to paste into Redmine. Next to it are the raw `traffic.log`, `before.txt`, `failed.txt`, `after.txt` and `events.txt`.
+
+**Options:** `--service <name>` breaks another Deployment, and `ROLLOUT_TIMEOUT` sets the detection time in seconds (default 90). The login defaults to the DEV admin, and `SMOKE_PASSWORD` is asked for when it is not set.
+
+**Safety:**
+- Only the chosen Deployment changes, for about 3 minutes. If the drill stops half way, a trap puts the earlier image back.
+- The broken image is deleted afterwards.
+- The drill does not call `deploy-dev.sh`, which can decide on a full DEV deploy.
+
 ## Known limitations
 
 - **A full DEV deploy resets DEV:** its databases and secrets are created new (the seed users come back). It happens on the first build, when DEV is missing or incomplete, and when a `k3s/dev` manifest or script changes; those builds also rebuild all 7 services. A commit to one service only replaces that service. PROD manifests are re-applied on every release by `k3s/prod/deploy.sh`.
