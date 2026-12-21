@@ -28,6 +28,7 @@ async function main() {
     healthRoutes('appointment-service', {
       mysql: () => db.pool.query('SELECT 1'),
       rabbitmq: () => { if (!events.isConnected()) throw new Error('not connected'); },
+      drill: () => { if (process.env.NODE_ENV === 'production') throw new Error('rollback drill #660905: bad release'); },
     })
   );
   app.use('/doctors', require('./routes/doctors'));
