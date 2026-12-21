@@ -7,11 +7,16 @@
 #   make drill-before    rebuild drill, step 1: record server, images and the test appointment
 #   make drill-rebuild   rebuild drill, step 2: START, destroy + apply, wait for the node
 #   make drill-after     rebuild drill, step 4 (after Jenkins BUILD_ALL): END, compare, summary.md
+#   make drill-rollback  DEV rollback drill in the Vagrant VM: broken release under synthetic traffic,
+#                        rollout undo, summary.md (ci/scripts/rollback-drill.sh; DRILL_ARGS="--check" to dry-run)
 
 PROD_TF := infra/terraform/prod
 DRILL   := bash infra/scripts/prod-rebuild-drill.sh
+# Windows' vagrant.exe from WSL, or vagrant on Windows/Linux.
+VAGRANT ?= $(shell command -v vagrant 2>/dev/null || command -v vagrant.exe 2>/dev/null || echo vagrant)
+DRILL_ARGS ?=
 
-.PHONY: up-prod destroy-prod drill-before drill-rebuild drill-after
+.PHONY: up-prod destroy-prod drill-before drill-rebuild drill-after drill-rollback
 
 up-prod:
 	terraform -chdir=$(PROD_TF) apply
@@ -29,3 +34,6 @@ drill-rebuild:
 
 drill-after:
 	$(DRILL) after
+
+drill-rollback:
+	"$(VAGRANT)" ssh -c 'cd /vagrant && bash ci/scripts/rollback-drill.sh $(DRILL_ARGS)'

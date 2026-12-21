@@ -121,6 +121,8 @@ curl -s http://$(hostname -I | cut -d" " -f1)/api/health   # every service "ok"
 kubectl -n citycare-dev logs deploy/auth-service  # logs of one service
 ```
 
+Rollback without downtime is shown by a timed drill. It releases a broken appointment-service under synthetic traffic, then runs `kubectl rollout undo`. Run `make drill-rollback` from the repo root; see [ci/README.md](../../ci/README.md#rollback-drill-dev).
+
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
