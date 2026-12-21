@@ -91,12 +91,32 @@ fi
 [[ -n ${CITYCARE_SMOKE_PASSWORD:-} ]] && { put smoke-user "${CITYCARE_SMOKE_USER:-admin@hcm.local}"; put smoke-password "$CITYCARE_SMOKE_PASSWORD"; }
 [[ -n ${CITYCARE_AWS_ACCESS_KEY_ID:-} ]]     && put aws-key-id "$CITYCARE_AWS_ACCESS_KEY_ID"
 [[ -n ${CITYCARE_AWS_SECRET_ACCESS_KEY:-} ]] && put aws-secret-key "$CITYCARE_AWS_SECRET_ACCESS_KEY"
-unset JENKINS_ADMIN_PASSWORD GITHUB_TOKEN CITYCARE_SMOKE_PASSWORD CITYCARE_AWS_ACCESS_KEY_ID CITYCARE_AWS_SECRET_ACCESS_KEY
+# Redmine release log (ci/scripts/release-note.sh): the API key is a secret; the URL and the issue number
+# are not, but are kept the same way so a later provision without them keeps them. They go into the
+# YAML below, so only plain values are accepted.
+if [[ -n ${CITYCARE_REDMINE_URL:-} ]]; then
+  url_re='^https?://[A-Za-z0-9._~:/?#@!$()*+,;=%-]+$'   # no spaces, quotes, | or &: it goes into YAML through sed
+  [[ $CITYCARE_REDMINE_URL =~ $url_re ]] \
+    || { echo "ERROR: CITYCARE_REDMINE_URL must be a plain http(s) URL" >&2; exit 1; }
+  put redmine-url "${CITYCARE_REDMINE_URL%/}"
+fi
+if [[ -n ${CITYCARE_REDMINE_RELEASE_ISSUE:-} ]]; then
+  [[ $CITYCARE_REDMINE_RELEASE_ISSUE =~ ^[0-9]+$ ]] \
+    || { echo "ERROR: CITYCARE_REDMINE_RELEASE_ISSUE must be an issue number" >&2; exit 1; }
+  put redmine-release-issue "$CITYCARE_REDMINE_RELEASE_ISSUE"
+fi
+[[ -n ${CITYCARE_REDMINE_API_KEY:-} ]] && put redmine-api-key "$CITYCARE_REDMINE_API_KEY"
+unset JENKINS_ADMIN_PASSWORD GITHUB_TOKEN CITYCARE_SMOKE_PASSWORD CITYCARE_AWS_ACCESS_KEY_ID CITYCARE_AWS_SECRET_ACCESS_KEY CITYCARE_REDMINE_API_KEY
 
 HAS_GITHUB=false; [[ -s $SECRETS/github-user && -s $SECRETS/github-token ]] && HAS_GITHUB=true
 HAS_SMOKE=false;  [[ -s $SECRETS/smoke-user && -s $SECRETS/smoke-password ]] && HAS_SMOKE=true
 HAS_AWS=false;    [[ -s $SECRETS/aws-key-id && -s $SECRETS/aws-secret-key ]] && HAS_AWS=true
 $HAS_AWS || echo "NOTE: no AWS key set; credential aws-citycare is not created (ECR/PROD stages need it)."
+HAS_REDMINE=false; [[ -s $SECRETS/redmine-api-key ]] && HAS_REDMINE=true
+REDMINE_URL=$(cat "$SECRETS/redmine-url" 2>/dev/null || true)
+REDMINE_RELEASE_ISSUE=$(cat "$SECRETS/redmine-release-issue" 2>/dev/null || true)
+[[ $HAS_REDMINE == true && -n $REDMINE_URL && -n $REDMINE_RELEASE_ISSUE ]] \
+  || echo "NOTE: Redmine release log not fully set (CITYCARE_REDMINE_URL, _RELEASE_ISSUE, _API_KEY); release notes are only archived, not posted."
 
 # ---------------------------------------------------------------- casc.yaml
 # Quoted heredocs: ${readFile:...} is JCasC syntax and must reach the file unexpanded.
@@ -118,6 +138,14 @@ jenkins:
   authorizationStrategy:
     loggedInUsersCanDoAnything:
       allowAnonymousRead: false
+  # Read by ci/scripts/release-note.sh (empty = the release note is not posted).
+  globalNodeProperties:
+    - envVars:
+        env:
+          - key: REDMINE_URL
+            value: "__REDMINE_URL__"
+          - key: REDMINE_RELEASE_ISSUE
+            value: "__REDMINE_RELEASE_ISSUE__"
 
 unclassified:
   location:
@@ -152,6 +180,14 @@ if $HAS_SMOKE; then cat <<'YAML'
               password: "${readFile:__SECRETS__/smoke-password}"
 YAML
 fi
+if $HAS_REDMINE; then cat <<'YAML'
+          - string:
+              scope: GLOBAL
+              id: redmine-api-key
+              description: "Redmine API key: posts each PROD release to the release log issue"
+              secret: "${readFile:__SECRETS__/redmine-api-key}"
+YAML
+fi
 if $HAS_AWS; then cat <<'YAML'
           - usernamePassword:
               scope: GLOBAL
@@ -163,7 +199,8 @@ YAML
 fi
 } > "$JH/casc.yaml.new"
 
-sed -i -e "s|__SECRETS__|$SECRETS|g" -e "s|__VM_IP__|$VM_IP|g" "$JH/casc.yaml.new"
+sed -i -e "s|__SECRETS__|$SECRETS|g" -e "s|__VM_IP__|$VM_IP|g" \
+       -e "s|__REDMINE_URL__|${REDMINE_URL//&/\\&}|g" -e "s|__REDMINE_RELEASE_ISSUE__|$REDMINE_RELEASE_ISSUE|g" "$JH/casc.yaml.new"
 install -o jenkins -g jenkins -m 600 "$JH/casc.yaml.new" "$JH/casc.yaml"
 rm -f "$JH/casc.yaml.new"
 chown -R jenkins:jenkins "$JH/plugins"

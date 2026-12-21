@@ -90,7 +90,7 @@ Until the DEV VM exists, DEV runs on the k3s in WSL (`k3s/dev`, working since 3 
   - **S3 traffic:** goes through a free **S3 gateway endpoint**.
   - **SSM and ECR:** reached through the internet gateway. There are no interface endpoints (about $7 per month each).
 - **Instance:**
-  - **CPU credits:** `cpu_credits = "standard"`, so there are no unlimited-mode credit charges.
+  - **CPU credits:** `cpu_credits = "unlimited"`. Standard mode ran out of credits on 21 Dec 2026 and throttled the node to 20 % CPU, because the steady load is above the t3a.medium baseline. CPU above the baseline is billed; see [Cost](#10-cost-estimate-to-be-checked-in-cost-explorer).
   - **Hardening:** IMDSv2 required; gp3 root volume encrypted, with `delete_on_termination`.
   - **Memory:** a 1–2 GB swapfile as a safety net for the 4 GB node.
   - **Image pulls:** the kubelet `ecr-credential-provider` uses the node role, so there is no pull secret to refresh.
@@ -217,17 +217,18 @@ Task-level breakdown: [wbs.md](wbs.md). Before each checkpoint, an evidence page
 
 | Item | Assumption | Approx. per month |
 |---|---|---|
-| EC2 `t3a.medium` | About 9 h per working day (≈ 200 h a month), stopped otherwise; standard CPU credits | ≈ $7.5 |
+| EC2 `t3a.medium` | About 9 h per working day (≈ 200 h a month), stopped otherwise | ≈ $7.5 |
+| CPU credits (unlimited mode) | CPU above the 20 % baseline: ≈ 0.2–0.4 vCPU × 200 h × $0.05 per vCPU-hour | ≈ $2–4 |
 | EBS gp3 30 GB | Billed even while the instance is stopped | ≈ $2.4 |
 | Public IPv4 | $0.005 an hour, only while running | ≈ $1 |
 | ECR and S3 | A few GB of images and backups, with lifecycle rules | ≈ $0.2–0.3 |
 | SSM (Session Manager, standard Parameter Store), EventBridge Scheduler, SNS email, 1 CloudWatch alarm, S3 gateway endpoint | Free, or inside the free tier | $0 |
-| **Total** | | **≈ $11–12 per month** (≈ $36 if it ran 24/7; check against my region's prices) |
+| **Total** | | **≈ $13–16 per month** (≈ $40 if it ran 24/7; check against my region's prices) |
 
 How I keep it low:
 - **Scheduled stop and start.** This is the biggest saving.
 - **No paid network extras:** no NAT gateway, load balancer, Elastic IP or interface endpoints.
-- **Standard CPU credits,** so there are no surprise charges.
+- **CPU credits watched:** unlimited mode bills only the CPU above the baseline. The surplus is checked in Cost Explorer (EC2 "CPU Credits" usage type). Cutting the steady load (probes, exporters) lowers it.
 - **Lifecycle rules on ECR and S3:** keep the last 10 images, and expire backups after 14 days.
 - **Logs:** application logs go to Loki on the monitoring VM, not CloudWatch Logs.
 - **Cost checks:** Cost Explorer twice a week and Infracost on Terraform changes. There is no AWS Budgets or billing alarm, because Budgets is not on the guideline's list and billing alarms exist only in `us-east-1`.

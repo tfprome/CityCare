@@ -44,14 +44,15 @@ resource "aws_iam_user_policy" "ci" {
 }
 
 # ---------------------------------------------------------------- CI role
-# Trusted by the CI user (Jenkins) and by the user who applies this stack, so the role can be tested
-# by hand from the engineer's PC (ci/scripts/*.sh assume it there too).
+# Trusted by the CI user only: Jenkins is the one caller. The engineer's own user cannot assume it, so
+# the role (and CloudTrail's AssumeRole events) always means "Jenkins with its own key". By hand,
+# ci/scripts/*.sh warn and go on with your own credentials.
 data "aws_iam_policy_document" "trust_ci" {
   statement {
     actions = ["sts:AssumeRole"]
     principals {
       type        = "AWS"
-      identifiers = [aws_iam_user.ci.arn, data.aws_caller_identity.current.arn]
+      identifiers = [aws_iam_user.ci.arn]
     }
   }
 }

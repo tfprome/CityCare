@@ -21,6 +21,9 @@ source "$(dirname "$0")/lib.sh"
 need aws git curl
 
 PREVIOUS="$REPORTS/prod-previous.txt"
+# The outcome, one line, for the release note (ci/scripts/release-note.sh).
+result() { echo "$*" > "$REPORTS/prod-result.txt"; }
+rm -f "$REPORTS/prod-result.txt"
 
 load_services "$@"; list=("${LIST[@]}")
 ((${#list[@]})) || { echo "nothing to deploy"; exit 0; }
@@ -38,13 +41,18 @@ prod_on_node release --tag "$SHA" --only "$only" --run "$CI_RUN" || rc=$?
 rm -f "$PREVIOUS"
 aws s3 cp --only-show-errors "$CI_S3/runs/$CI_RUN/prod-previous.txt" "$PREVIOUS" 2>/dev/null \
   || echo "(the node left no prod-previous.txt)"
-((rc == 0)) || die "the PROD deploy failed; the earlier images were put back (see the node output above)"
+if ((rc != 0)); then
+  result "deploy failed on the node; the earlier images were put back"
+  die "the PROD deploy failed; the earlier images were put back (see the node output above)"
+fi
 
 # ---------------------------------------------------------------- smoke test
 if ! SMOKE_ENV=prod bash "$REPO_ROOT/ci/scripts/smoke-test.sh" "http://$PROD_IP"; then
-  prod_on_node rollback --run "$CI_RUN" || true
+  if prod_on_node rollback --run "$CI_RUN"; then result "PROD smoke test failed; rolled back"
+  else result "PROD smoke test failed; the rollback did not finish, check PROD by hand"; fi
   die "the PROD smoke test failed; the earlier images were put back"
 fi
 
+result "released"
 step "Released to PROD: http://$PROD_IP"
 cat "$REPORTS/ecr-digests.txt" 2>/dev/null || true
