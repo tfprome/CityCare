@@ -104,9 +104,16 @@ Jenkins never uses a personal key. Two IAM objects in `infra/terraform/persisten
 | | Can do |
 |---|---|
 | user `trainee-30256-citycare-user-ci` | Only `sts:AssumeRole` on the CI role. Its access key is the credential `aws-citycare`. |
-| role `trainee-30256-citycare-role-ci` | ECR push and pull on the 7 CityCare repos. `ssm:SendCommand` with `AWS-RunShellScript` on instances tagged `Owner=trainee-30256`, `Project=citycare`, and reading the command status. `ec2:DescribeInstances`. S3 under `s3://trainee-30256-citycare-s3-backup1/ci/` only. **No** SSM parameters, no other bucket, no IAM. |
+| role `trainee-30256-citycare-role-ci` | Trusted by the CI user **only**: your own user cannot assume it. ECR push and pull on the 7 CityCare repos. `ssm:SendCommand` with `AWS-RunShellScript` on instances tagged `Owner=trainee-30256`, `Project=citycare`, and reading the command status. `ec2:DescribeInstances`. S3 under `s3://trainee-30256-citycare-s3-backup1/ci/` only. **No** SSM parameters, no other bucket, no IAM. |
 
-`ci/scripts/lib.sh` (`aws_ci_role`) swaps the key for the role's temporary keys (1 hour) at the start of every AWS step. The log shows `AWS as arn:aws:sts::<account>:assumed-role/trainee-30256-citycare-role-ci/jenkins-citycare-<n>`. If the assume fails, the build stops.
+`ci/scripts/lib.sh` (`aws_ci_role`) swaps the key for the role's temporary keys (1 hour) at the start of every AWS step. The log shows both who holds the key and the role session:
+```
+AWS key of: arn:aws:iam::<account>:user/trainee-30256-citycare-user-ci
+AWS as arn:aws:sts::<account>:assumed-role/trainee-30256-citycare-role-ci/jenkins-citycare-<n>
+```
+The "AWS as" line alone does not prove which key Jenkins holds: it looks the same for any user the role trusts. In Jenkins, a key that is not the CI user's stops the build at once, and so does a failed assume. By hand, the role refuses your own user, so the scripts warn and go on with your credentials.
+
+To check from your PC that Jenkins really uses the CI user's key: `aws iam get-access-key-last-used --access-key-id <CI key id>` shows the time of the last build and service `sts`. CloudTrail's `AssumeRole` events show `userIdentity.arn = …user/trainee-30256-citycare-user-ci`.
 
 **Why PROD is deployed with Run Command.** The boundary gives roles no `ssm:StartSession`, so the role cannot open the SSM tunnel to the k3s API. It may run `AWS-RunShellScript` on our own instance. So `deploy-prod.sh` and `monitoring-prod.sh` do the following (`prod_on_node` in `lib.sh`):
 1. Upload this commit's `k3s/prod` and `k3s/monitoring` (`git archive`) to `s3://…backup1/ci/bundles/<run>.tar.gz`.

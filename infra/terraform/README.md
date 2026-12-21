@@ -86,7 +86,7 @@ aws iam create-access-key --user-name trainee-30256-citycare-user-ci   # shown o
 # put them in vagrant/.env as CITYCARE_AWS_ACCESS_KEY_ID / CITYCARE_AWS_SECRET_ACCESS_KEY, then:
 vagrant provision --provision-with jenkins
 ```
-Your personal key stays on your PC only (Terraform, `deploy.sh` by hand, the probes).
+Your personal key stays on your PC only (Terraform, `deploy.sh` by hand, the probes). It must not be in `vagrant/.env`: the role trusts only the CI user, and the pipeline stops if the Jenkins key belongs to anyone else. Switch Jenkins to the CI key **before** applying a trust change, so no build is left without a working key.
 
 **Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only (`make destroy-prod`, `make up-prod`). Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it. On every boot the node uploads its k3s kubeconfig to `s3://<backup bucket>/k3s/kubeconfig.yaml` (node role: `s3:PutObject` on that one key). That is how `k3s/prod/deploy.sh` reaches the cluster from your PC without SSM Run Command, which the trainee user may not use. Jenkins uses Run Command instead, as the CI role, which the boundary allows. Its deploy runs on the node.
 

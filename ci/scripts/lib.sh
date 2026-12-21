@@ -50,18 +50,26 @@ ecr_digest_of() {
 # ci/ prefix of the backup bucket. No SSM parameters, no other bucket, no IAM.
 #
 # aws_ci_role swaps the credentials in the env (or the default profile, by hand) for the role's
-# temporary keys (1 hour), and logs the role session ARN as evidence. Returns 1 when there are no AWS
-# credentials at all. In Jenkins (JENKINS_URL set) a failed assume stops the build; by hand it warns
-# and goes on with your own credentials. CI_ROLE=off skips it (by hand only).
+# temporary keys (1 hour). It logs the key's owner ("AWS key of") and the role session ("AWS as") as
+# evidence. Returns 1 when there are no AWS credentials at all.
+# In Jenkins (JENKINS_URL set) the key must belong to the CI user, and a failed assume stops the build.
+# By hand the role refuses you (it trusts only the CI user), so it warns and goes on with your own
+# credentials. CI_ROLE=off skips it (by hand only).
 CI_ROLE_NAME="trainee-${TRAINEE_ID}-citycare-role-ci"
+CI_USER_NAME="trainee-${TRAINEE_ID}-citycare-user-ci"
 aws_ci_role() {
   command -v aws >/dev/null || return 1
   if [[ -n ${AWS_SESSION_TOKEN:-} || ${CI_ROLE:-on} == off ]]; then
     aws sts get-caller-identity >/dev/null 2>&1   # already a role session, or skipped on purpose
     return
   fi
-  local account session creds
-  account=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) || return 1
+  local account caller session creds
+  read -r account caller < <(aws sts get-caller-identity --query '[Account,Arn]' --output text 2>/dev/null) || true
+  [[ -n ${account:-} && -n ${caller:-} ]] || return 1
+  echo "AWS key of: $caller"
+  if [[ -n ${JENKINS_URL:-} && $caller != "arn:aws:iam::${account}:user/${CI_USER_NAME}" ]]; then
+    die "the Jenkins credential aws-citycare is not the key of ${CI_USER_NAME} (it is $caller). Put the CI user's key in vagrant/.env (CITYCARE_AWS_ACCESS_KEY_ID/SECRET), then: vagrant provision --provision-with jenkins"
+  fi
   # Session names allow letters, digits and +=,.@- only, at most 64 characters.
   # Jenkins' BUILD_TAG is jenkins-<job>-<build number>.
   session=$(printf '%s' "${BUILD_TAG:-manual-$(id -un)}" | tr -c 'A-Za-z0-9+=,.@-' '-' | cut -c1-64)
@@ -69,8 +77,8 @@ aws_ci_role() {
                  --role-session-name "$session" --duration-seconds 3600 \
                  --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text); then
     [[ -z ${JENKINS_URL:-} ]] \
-      || die "could not assume $CI_ROLE_NAME. The Jenkins credential aws-citycare must be the key of trainee-${TRAINEE_ID}-citycare-user-ci (infra/terraform/README.md)"
-    echo "WARNING: could not assume $CI_ROLE_NAME; going on with your own AWS credentials" >&2
+      || die "could not assume $CI_ROLE_NAME as ${CI_USER_NAME}: check the role's trust (infra/terraform/persistent/iam-ci.tf)"
+    echo "WARNING: could not assume $CI_ROLE_NAME (it trusts only ${CI_USER_NAME}); going on with your own AWS credentials" >&2
     return 0
   fi
   read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<<"$creds"
