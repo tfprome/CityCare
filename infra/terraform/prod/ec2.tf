@@ -1,4 +1,4 @@
-# The one server: t3a.medium, gp3 root, IMDSv2, standard CPU credits, k3s from user_data.
+# The one server: t3a.medium, gp3 root, IMDSv2, unlimited CPU credits, k3s from user_data.
 # The data volume comes from ../persistent and is only attached here.
 
 # Latest Ubuntu 24.04 LTS AMI from Canonical (owner 099720109477).
@@ -28,9 +28,13 @@ resource "aws_instance" "app" {
   vpc_security_group_ids = [aws_security_group.app.id]
   iam_instance_profile   = aws_iam_instance_profile.node.name
 
-  # No unlimited-mode credit charges.
+  # Unlimited: the steady load (k3s, 3 databases, 7 services, the monitoring stack) is above the 20 %
+  # baseline of a t3a.medium. In standard mode the credits ran out (21 Dec 2026) and AWS held the node at
+  # 20 % CPU: deploys crawled, SSM sessions timed out, health checks failed. Unlimited lets it burst; CPU
+  # above the baseline is billed (about $0.05 per vCPU-hour for t3a, a few dollars a month with the daily
+  # stop). Changing this is in place: no restart, no new instance.
   credit_specification {
-    cpu_credits = "standard"
+    cpu_credits = "unlimited"
   }
 
   # IMDSv2 only. Hop limit 2 so pods (one network hop away) can use the node role.

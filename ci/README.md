@@ -60,9 +60,42 @@ A value given once is kept in the VM (`/var/lib/jenkins/casc-secrets`), so later
 | `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s | none (always created) | stages 1, 6–7 |
 | `github` | username/password | Read access to the repo | `GITHUB_USER`, `GITHUB_TOKEN` | job checkout |
 | `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local` | `CITYCARE_SMOKE_PASSWORD` (`CITYCARE_SMOKE_USER` optional) | stages 7, 10 |
+| `redmine-api-key` | secret text | Redmine API key, for the [release log](#release-log). The URL and the issue number come from the Jenkins env vars `REDMINE_URL` and `REDMINE_RELEASE_ISSUE` | `CITYCARE_REDMINE_API_KEY` (and `CITYCARE_REDMINE_URL`, `CITYCARE_REDMINE_RELEASE_ISSUE`) | post section |
 | `aws-citycare` | username/password | Access key of the IAM user **`trainee-30256-citycare-user-ci`**, never a personal key. It can only assume the CI role (see [AWS access](#aws-access-the-ci-role)). | `CITYCARE_AWS_ACCESS_KEY_ID`, `CITYCARE_AWS_SECRET_ACCESS_KEY` | stages 4 (reuse from ECR), 9–11 |
 
 PROD runs the same demo users as DEV (`seed.js`), so one smoke login serves both.
+
+## Release log
+
+Every approved PROD release gets a note on one Redmine issue, the **PROD release log**. Rolled-back and failed releases get one too. `ci/scripts/release-note.sh` runs in the `post` section of the Jenkinsfile whenever the approval was given. It writes `reports/release-note.md` (archived with the build) and posts it through the Redmine REST API.
+
+The note holds:
+- the commit (and PR);
+- the Jenkins build and its link;
+- the services;
+- who approved and when (the Approve PROD stage records both);
+- lint and unit test counts per service;
+- gitleaks findings;
+- Trivy HIGH/CRITICAL per service;
+- the DEV and PROD smoke results;
+- the image digests;
+- the images it replaced (the rollback target);
+- the result (`reports/prod-result.txt` from `deploy-prod.sh`).
+
+Posting never fails the build. Without the credential, or when Redmine can't be reached, the note stays in the build's artifacts and the log says so.
+
+**Setup:**
+1. Create the issue.
+2. Get your API key (Redmine → My account → API access key; the REST API must be enabled).
+3. Set `CITYCARE_REDMINE_URL`, `CITYCARE_REDMINE_RELEASE_ISSUE` and `CITYCARE_REDMINE_API_KEY` in `vagrant/.env`.
+4. Run `vagrant provision --provision-with jenkins`.
+5. Check that the VM reaches Redmine: `vagrant ssh -c 'curl -sI <url>'`.
+
+**Releases from before the release log:**
+```bash
+ci/scripts/release-note.sh --backfill <sha> [--build <n>] [--post]
+```
+This reads the commit from git and the per-service digests and push times from ECR (your AWS login, read-only), then writes `reports/release-note-<sha>.md`. The push time bounds the approval: images are pushed only after it. Add the Jenkins build number from the job history.
 
 ## AWS access: the CI role
 

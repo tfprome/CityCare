@@ -10,6 +10,8 @@
 #   GITHUB_USER / GITHUB_TOKEN                                    -> credential "github"
 #   CITYCARE_SMOKE_USER / CITYCARE_SMOKE_PASSWORD                 -> credential "citycare-dev-smoke-user"
 #   CITYCARE_AWS_ACCESS_KEY_ID / CITYCARE_AWS_SECRET_ACCESS_KEY   -> credential "aws-citycare"
+#   CITYCARE_REDMINE_API_KEY                                      -> credential "redmine-api-key"
+#   CITYCARE_REDMINE_URL / CITYCARE_REDMINE_RELEASE_ISSUE         -> Jenkins env vars (the release log)
 # Jenkins re-applies its configuration on every start (each `vagrant up`), and that removes any
 # credential added in the UI. To add or change one on a running VM, edit vagrant/.env, then:
 #   vagrant provision --provision-with jenkins
@@ -70,6 +72,9 @@ Vagrant.configure("2") do |config|
     "CITYCARE_SMOKE_PASSWORD" => ENV["CITYCARE_SMOKE_PASSWORD"].to_s,
     "CITYCARE_AWS_ACCESS_KEY_ID"     => ENV["CITYCARE_AWS_ACCESS_KEY_ID"].to_s,
     "CITYCARE_AWS_SECRET_ACCESS_KEY" => ENV["CITYCARE_AWS_SECRET_ACCESS_KEY"].to_s,
+    "CITYCARE_REDMINE_URL"           => ENV["CITYCARE_REDMINE_URL"].to_s,
+    "CITYCARE_REDMINE_RELEASE_ISSUE" => ENV["CITYCARE_REDMINE_RELEASE_ISSUE"].to_s,
+    "CITYCARE_REDMINE_API_KEY"       => ENV["CITYCARE_REDMINE_API_KEY"].to_s,
   }
 
   config.vm.post_up_message = <<~MSG

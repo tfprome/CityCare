@@ -12,6 +12,8 @@
 // vagrant/provision/50-jenkins.sh from env vars; ones added in the UI are lost on the next restart.
 //   k3s-dev-kubeconfig       file              kubeconfig of DEV k3s
 //   citycare-dev-smoke-user  username/password login used by the smoke tests (DEV and PROD)
+//   redmine-api-key          secret text       Redmine API key; release-note.sh posts each PROD release to
+//                                              the issue REDMINE_RELEASE_ISSUE at REDMINE_URL (JCasC env vars)
 //   aws-citycare             username/password access key of the IAM user trainee-<id>-citycare-user-ci.
 //                                              It can only assume trainee-<id>-citycare-role-ci, and the
 //                                              scripts do every AWS call as that role (ci/scripts/lib.sh
@@ -152,12 +154,19 @@ pipeline {
     }
 
     // The only manual step (must-have 4). Abort = nothing goes to ECR or PROD.
+    // Who approved and when goes into the release note (ci/scripts/release-note.sh). `date` in a shell
+    // step, because Date formatting in the Groovy sandbox needs a script approval.
     stage('Approve PROD') {
       when { expression { env.CHANGED || env.MONITORING } }
       steps {
-        timeout(time: 8, unit: 'HOURS') {
-          input message: "Release ${env.SHA} to PROD?\nServices: ${env.CHANGED ?: 'none'}\nMonitoring: ${env.MONITORING ?: 'unchanged'}\nDEV is running it and passed its checks.",
-                ok: 'Release to PROD'
+        script {
+          env.APPROVAL_REQUESTED_AT = sh(returnStdout: true, script: 'date -Is').trim()
+          timeout(time: 8, unit: 'HOURS') {
+            // With only a submitter parameter, input returns the approver's user ID.
+            env.APPROVED_BY = input(message: "Release ${env.SHA} to PROD?\nServices: ${env.CHANGED ?: 'none'}\nMonitoring: ${env.MONITORING ?: 'unchanged'}\nDEV is running it and passed its checks.",
+                                    ok: 'Release to PROD', submitterParameter: 'APPROVER')
+          }
+          env.APPROVED_AT = sh(returnStdout: true, script: 'date -Is').trim()
         }
       }
     }
@@ -201,6 +210,22 @@ pipeline {
 
   post {
     always {
+      // Every approved release gets a note on the Redmine release log issue, with its result, even when
+      // it was rolled back. Posting never fails the build; without the credential the note is only
+      // written to reports/release-note.md (archived below). Builds stopped before the approval post nothing.
+      script {
+        if (env.APPROVED_AT) {
+          env.BUILD_RESULT = currentBuild.currentResult
+          try {
+            withCredentials([string(credentialsId: 'redmine-api-key', variable: 'REDMINE_API_KEY')]) {
+              sh 'bash ci/scripts/release-note.sh || true'
+            }
+          } catch (err) {
+            echo "No Redmine credential (redmine-api-key): ${err.getMessage()}. Writing the note file only."
+            sh 'bash ci/scripts/release-note.sh || true'
+          }
+        }
+      }
       archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
       sh 'docker image prune -f >/dev/null 2>&1 || true'
     }

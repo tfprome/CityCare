@@ -250,11 +250,11 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 
 | | |
 |---|---|
-| **Decision** | **EventBridge Scheduler** starts the EC2 at 08:30 and stops it at 18:00 on working days, calling the EC2 API directly. `cpu_credits = "standard"`. Lifecycle rules on ECR and S3. Costs are checked twice a week in **Cost Explorer**, and Terraform changes are priced with **Infracost** |
+| **Decision** | **EventBridge Scheduler** starts the EC2 at 08:30 and stops it at 18:00 on working days, calling the EC2 API directly. `cpu_credits = "unlimited"` (was `standard` until 21 Dec 2026, see Trade-offs). Lifecycle rules on ECR and S3. Costs are checked twice a week in **Cost Explorer**, and Terraform changes are priced with **Infracost** |
 | **Alternatives** | Running 24/7; AWS Budgets alarms |
 | **Why** | The server is needed only during working hours. AWS Budgets is not on the guideline's list |
-| **Benefits** | About **$11–12 a month instead of about $36** · no surprise CPU-credit charges · a price is seen before a change is applied · the daily restart doubles as a self-healing test |
-| **Trade-offs** | The platform must come back healthy by itself every morning, so every workload is a Deployment or StatefulSet with probes, and data is on persistent volumes |
+| **Benefits** | About **$13–16 a month instead of about $40** · a price is seen before a change is applied · the daily restart doubles as a self-healing test |
+| **Trade-offs** | The platform must come back healthy by itself every morning, so every workload is a Deployment or StatefulSet with probes, and data is on persistent volumes. **CPU credits:** the steady load (k3s, 3 databases, 7 services, monitoring) is above the t3a.medium baseline of 20 %. In `standard` mode the credits ran out on 21 Dec 2026, and AWS held the node at 20 % CPU: deploys crawled and SSM sessions timed out. `unlimited` removes the throttle; CPU above the baseline is billed (≈ $0.05 per vCPU-hour, a few dollars a month) and checked in Cost Explorer |
 
 ---
 
