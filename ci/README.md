@@ -24,8 +24,8 @@ The Jenkinsfile only sets the order of the stages. Each step is a script in `ci/
 | 7 | Smoke test DEV | `smoke-test.sh` | Read-only API checks through nginx and the gateway: `/health`, `/api/health`, login, then one call per service (auth, appointment, patient, billing, notification), and that a missing or forged token gets 401 and `/api/internal/*` gets 404. A failure puts the DEV images back. | 4, 7 |
 | 8 | Approve PROD | Jenkins `input` | The **only manual step**. Abort it and nothing goes to ECR or PROD. It waits up to 8 hours. | 4 |
 | 9 | Push to ECR | `push-ecr.sh` | Pushes the same image under the same SHA tag. The repos are immutable. | 4 |
-| 10 | Deploy PROD | `deploy-prod.sh` | Runs `k3s/prod/deploy.sh --tag <sha> --only <services>`, then the same smoke test through the SSM tunnel. A failure puts the earlier images back. | 4 |
-| 7b, 11 | Monitoring DEV, Monitoring PROD | `check-monitoring.sh`, then `k3s/monitoring/deploy.sh dev\|prod` | *Monitoring DEV* first checks and unit-tests the alert and SLO rules with promtool (`k3s/monitoring/rules/`, `rules/tests/`); a broken rule stops the build before DEV and the approval. Only when `changed-services.sh` writes `reports/monitoring.txt`: a file under `k3s/monitoring` changed (not README), the `monitoring` namespace is missing in DEV, or there is no base. DEV runs before the approval, PROD after it (and after Deploy PROD). See `k3s/monitoring/README.md`. | 5 |
+| 10 | Deploy PROD | `deploy-prod.sh` | Runs `k3s/prod/deploy.sh --tag <sha> --only <services>` **on the PROD node** through SSM Run Command (`k3s/prod/node-run.sh`), then the same smoke test through the public URL. A failure puts the earlier images back. See [AWS access](#aws-access-the-ci-role). | 4 |
+| 7b, 11 | Monitoring DEV, Monitoring PROD | `check-monitoring.sh`, then `k3s/monitoring/deploy.sh dev`, or `monitoring-prod.sh` (the same script for `prod`, run on the node) | *Monitoring DEV* first checks and unit-tests the alert and SLO rules with promtool (`k3s/monitoring/rules/`, `rules/tests/`); a broken rule stops the build before DEV and the approval. Only when `changed-services.sh` writes `reports/monitoring.txt`: a file under `k3s/monitoring` changed (not README), the `monitoring` namespace is missing in DEV, or there is no base. DEV runs before the approval, PROD after it (and after Deploy PROD). See `k3s/monitoring/README.md`. | 5 |
 
 When no service changed (docs, Terraform, `k3s/`, `ci/`), only stages 1–2 run, plus the monitoring stages and the approval when `k3s/monitoring` changed. The build is still green: there is nothing to release.
 
@@ -60,15 +60,47 @@ A value given once is kept in the VM (`/var/lib/jenkins/casc-secrets`), so later
 | `k3s-dev-kubeconfig` | file | kubeconfig of the DEV k3s | none (always created) | stages 1, 6–7 |
 | `github` | username/password | Read access to the repo | `GITHUB_USER`, `GITHUB_TOKEN` | job checkout |
 | `citycare-dev-smoke-user` | username/password | Smoke-test login, e.g. `admin@hcm.local` | `CITYCARE_SMOKE_PASSWORD` (`CITYCARE_SMOKE_USER` optional) | stages 7, 10 |
-| `aws-citycare` | username/password | **Your own** IAM access key ID (username) and secret access key (password) | `CITYCARE_AWS_ACCESS_KEY_ID`, `CITYCARE_AWS_SECRET_ACCESS_KEY` | stages 4 (reuse from ECR), 9–10 |
+| `aws-citycare` | username/password | Access key of the IAM user **`trainee-30256-citycare-user-ci`**, never a personal key. It can only assume the CI role (see [AWS access](#aws-access-the-ci-role)). | `CITYCARE_AWS_ACCESS_KEY_ID`, `CITYCARE_AWS_SECRET_ACCESS_KEY` | stages 4 (reuse from ECR), 9–11 |
 
 PROD runs the same demo users as DEV (`seed.js`), so one smoke login serves both.
+
+## AWS access: the CI role
+
+Jenkins never uses a personal key. Two IAM objects in `infra/terraform/persistent/iam-ci.tf` handle it. Both have the trainee permissions boundary and the five tags:
+
+| | Can do |
+|---|---|
+| user `trainee-30256-citycare-user-ci` | Only `sts:AssumeRole` on the CI role. Its access key is the credential `aws-citycare`. |
+| role `trainee-30256-citycare-role-ci` | ECR push and pull on the 7 CityCare repos. `ssm:SendCommand` with `AWS-RunShellScript` on instances tagged `Owner=trainee-30256`, `Project=citycare`, and reading the command status. `ec2:DescribeInstances`. S3 under `s3://trainee-30256-citycare-s3-backup1/ci/` only. **No** SSM parameters, no other bucket, no IAM. |
+
+`ci/scripts/lib.sh` (`aws_ci_role`) swaps the key for the role's temporary keys (1 hour) at the start of every AWS step. The log shows `AWS as arn:aws:sts::<account>:assumed-role/trainee-30256-citycare-role-ci/jenkins-citycare-<n>`. If the assume fails, the build stops.
+
+**Why PROD is deployed with Run Command.** The boundary gives roles no `ssm:StartSession`, so the role cannot open the SSM tunnel to the k3s API. It may run `AWS-RunShellScript` on our own instance. So `deploy-prod.sh` and `monitoring-prod.sh` do the following (`prod_on_node` in `lib.sh`):
+1. Upload this commit's `k3s/prod` and `k3s/monitoring` (`git archive`) to `s3://…backup1/ci/bundles/<run>.tar.gz`.
+2. Send `AWS-RunShellScript` to the node: download the bundle, then run `k3s/prod/node-run.sh release|rollback|monitoring`.
+3. Wait for it, and print the node's output from `s3://…backup1/ci/output/<run>/`. A copy goes to `reports/prod-node/`.
+
+On the node, `deploy.sh` runs in node mode (`CITYCARE_ON_NODE=1`, `k3s/prod/lib/access.sh`):
+- kubectl uses the local k3s.
+- The secrets come from SSM with the **node** role.
+- Nothing secret is ever in the command text, which SSM keeps.
+
+`node-run.sh release` records the running images (`reports/prod-previous.txt` comes from `s3://…backup1/ci/runs/<run>/`) and rolls back on the node if the deploy fails. The smoke test runs from Jenkins against `http://<node public IP>`. If it fails, `node-run.sh rollback` runs.
+
+Old files under `ci/` expire after 14 days (backup bucket lifecycle).
+
+**Changing the key:**
+1. Run `aws iam create-access-key --user-name trainee-30256-citycare-user-ci`.
+2. Put the key in `vagrant/.env` (`CITYCARE_AWS_*`).
+3. Run `vagrant provision --provision-with jenkins`.
+4. Delete the old key with `aws iam delete-access-key`.
 
 ## Needed on the Jenkins VM (to be provisioned later)
 
 Vagrant provisioning for these is not done yet. Until it is, stages 1–8 work, and stage 9 stops with a message naming what's missing.
 
-- **AWS CLI v2** and the **Session Manager plugin** (`session-manager-plugin`).
+- **AWS CLI v2**. No Session Manager plugin and no PROD kubeconfig: Jenkins never opens a tunnel to PROD.
+- The Jenkins VM's public IP (the same as your PC's) in `allowed_ingress_cidrs` (`infra/terraform/prod/terraform.tfvars`), for the PROD smoke test.
 - The Jenkins credential **`aws-citycare`**: set its env vars and provision, as above.
 - The job itself. The plan is to create it as code with `job-dsl` in JCasC. Until then, create it by hand:
   *New Item* → name `citycare`, type **Pipeline** → *Pipeline script from SCM* → Git `https://github.com/tfprome/CityCare.git`, credentials `github`, branch `*/main`, script path `ci/Jenkinsfile`. Polling (`H/2 * * * *`) comes from the Jenkinsfile after the first run.

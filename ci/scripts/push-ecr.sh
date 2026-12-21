@@ -7,8 +7,9 @@
 # means the same digest. A re-run of the same commit finds the tag already there and skips it.
 # Writes "<service> <digest>" lines to reports/ecr-digests.txt.
 #
-# Needs: AWS credentials in the env (Jenkins credential aws-citycare: your own IAM access key),
-# docker, aws. The ECR login password goes through a pipe, never on a command line.
+# Needs: AWS credentials in the env (Jenkins credential aws-citycare, the CI user's key; ecr_login
+# assumes the CI role first), docker, aws. The ECR login password goes through a pipe, never on a
+# command line.
 source "$(dirname "$0")/lib.sh"
 need aws docker
 

@@ -12,8 +12,11 @@
 // vagrant/provision/50-jenkins.sh from env vars; ones added in the UI are lost on the next restart.
 //   k3s-dev-kubeconfig       file              kubeconfig of DEV k3s
 //   citycare-dev-smoke-user  username/password login used by the smoke tests (DEV and PROD)
-//   aws-citycare             username/password your own IAM access key ID / secret access key
-//                                              (ECR push and PROD deploy only)
+//   aws-citycare             username/password access key of the IAM user trainee-<id>-citycare-user-ci.
+//                                              It can only assume trainee-<id>-citycare-role-ci, and the
+//                                              scripts do every AWS call as that role (ci/scripts/lib.sh
+//                                              aws_ci_role): ECR push/pull, SSM Run Command on the PROD
+//                                              node, s3://…backup1/ci/. Never a personal key.
 
 pipeline {
   agent any
@@ -163,9 +166,7 @@ pipeline {
       when { expression { env.CHANGED } }
       steps {
         sh '''
-          for t in aws session-manager-plugin; do
-            command -v "$t" >/dev/null || { echo "ERROR: '$t' is not installed on the Jenkins VM (ci/README.md, 'Needed on the Jenkins VM')" >&2; exit 1; }
-          done
+          command -v aws >/dev/null || { echo "ERROR: 'aws' is not installed on the Jenkins VM (ci/README.md, 'Needed on the Jenkins VM')" >&2; exit 1; }
         '''
         withCredentials([usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
           sh 'bash ci/scripts/push-ecr.sh'
@@ -180,7 +181,8 @@ pipeline {
           usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY'),
           usernamePassword(credentialsId: 'citycare-dev-smoke-user', usernameVariable: 'SMOKE_USER', passwordVariable: 'SMOKE_PASSWORD')
         ]) {
-          // Deploy, smoke test and (on failure) rollback, all through one SSM tunnel.
+          // Deploy and (on failure) rollback run ON the node through SSM Run Command; the smoke test
+          // goes through the public URL. See ci/scripts/deploy-prod.sh.
           sh 'bash ci/scripts/deploy-prod.sh'
         }
       }
@@ -191,7 +193,7 @@ pipeline {
       when { expression { env.MONITORING } }
       steps {
         withCredentials([usernamePassword(credentialsId: 'aws-citycare', usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
-          sh 'bash k3s/monitoring/deploy.sh prod'
+          sh 'bash ci/scripts/monitoring-prod.sh'
         }
       }
     }

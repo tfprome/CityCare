@@ -4,6 +4,7 @@
 #   ecr.tf     one image repository per service (PROD runs the same digest after a rebuild)
 #   ebs.tf     the data volume of MongoDB, MySQL and RabbitMQ
 #   alerts.tf  the SNS topic and email subscription (no new confirmation click after a rebuild)
+#   iam-ci.tf  the Jenkins CI user and CI role (ECR push, Run Command on the node, s3://…backup1/ci/)
 # State: S3 bucket from ../bootstrap, see backend.tf.
 
 terraform {

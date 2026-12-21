@@ -6,7 +6,10 @@
 #   ./deploy.sh                             re-apply everything and keep the images that are running
 #   ./deploy.sh --refresh-kubeconfig        accepted for old notes; the kubeconfig is now downloaded on every run
 #
-# How it reaches the cluster: no port is open on the server. The k3s API is forwarded through
+# Jenkins runs this ON the node through SSM Run Command (k3s/prod/node-run.sh, CITYCARE_ON_NODE=1):
+# then kubectl uses the local k3s and AWS calls use the node role, with no tunnel (lib/access.sh).
+#
+# How it reaches the cluster from a PC: no port is open on the server. The k3s API is forwarded through
 # SSM Session Manager to 127.0.0.1:$PROD_K8S_PORT (16443, so it never clashes with a local k3s on 6443).
 # The tunnel is opened here if it is not already up (and then closed when the script ends); an open
 # tunnel, for example from ci/scripts/deploy-prod.sh, is reused and left open. See lib/access.sh.
@@ -220,8 +223,7 @@ if ((${#failed[@]})); then
   echo "Undo:    KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS rollout undo deployment/${failed[0]}"
   exit 1
 fi
-ip=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
-  --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+ip=$(prod_public_ip)
 cat <<EOF
 
 CityCare PROD is up:  http://$ip   (or http://$ip.sslip.io; the IP changes at every start)
