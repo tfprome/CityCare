@@ -1,0 +1,171 @@
+# db-restore: a one-off Job that restores databases from one backup run in S3 (#661116, BR-06.2).
+# NOT applied by deploy.sh: k3s/prod/restore.sh fills in the placeholders (RESTORE_ID, BACKUP_RUN,
+# the database lists, BACKUP_ROLE_ARN) and applies it, then waits for it. Restore only through that script.
+#
+#   download        (aws-cli)   role-backup (read under db/ only): copies s3://…-s3-backup1/db/<run>/ into an
+#                               emptyDir and checks every file against SHA256SUMS. A bad file stops here,
+#                               before anything is dropped.
+#   restore-mysql   (mysql:8.4) per database: DROP DATABASE, then that database's part of mysql.sql.gz
+#   restore-mongo   (mongo:7)   per database: dropDatabase(), then mongorestore of mongo-<db>.archive.gz
+#
+# Each database is replaced as a whole, so it is exactly as it was at the backup: rows written after the
+# backup are gone (that is the RPO). Database users and their rights are not touched: they live outside
+# the dropped database (mysql.user / mysql.db, MongoDB admin.system.users).
+# Root credentials come from the mysql-admin and mongo-admin Secrets. The pod carries the db-backup label,
+# so the network policies let it reach the databases (50-network-policies.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-restore-script
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/component: restore, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  download.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    mkdir -p "$HOME/.aws"
+    printf '[default]\nrole_arn = %s\ncredential_source = Ec2InstanceMetadata\nregion = %s\n' \
+      "$BACKUP_ROLE_ARN" "$AWS_REGION" > "$HOME/.aws/config"
+    src="s3://$BACKUP_BUCKET/db/$BACKUP_RUN/"
+    echo "$(date -Is) download $src"
+    aws s3 cp --recursive --no-progress --only-show-errors "$src" /backup/
+    cd /backup
+    [ -s SHA256SUMS ] || { echo "ERROR: $src has no SHA256SUMS: not a complete backup" >&2; exit 1; }
+    cat backup.txt 2>/dev/null || true
+    sha256sum -c SHA256SUMS
+    if [ -n "$MYSQL_DATABASES" ]; then [ -s mysql.sql.gz ] || { echo "ERROR: no mysql.sql.gz in this backup" >&2; exit 1; }; fi
+    for db in $MONGO_DATABASES; do
+      [ -s "mongo-$db.archive.gz" ] || { echo "ERROR: no mongo-$db.archive.gz in this backup" >&2; exit 1; }
+    done
+    echo "$(date -Is) download ok"
+  restore-mysql.sh: |
+    #!/bin/bash
+    # mysql.sql.gz holds several databases; each starts at a "-- Current Database: `<name>`" line. The
+    # lines before the first one (session settings) are kept for every database.
+    set -euo pipefail
+    [ -n "$MYSQL_DATABASES" ] || { echo "no MySQL database to restore"; exit 0; }
+    export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"
+    m() { mysql -h mysql -P 3306 -u root --default-character-set=utf8mb4 "$@"; }
+    for db in $MYSQL_DATABASES; do
+      part="/backup/mysql-$db.sql"
+      zcat /backup/mysql.sql.gz | awk -v db="$db" '
+        /^-- Current Database: `/ { cur = $0; sub(/^-- Current Database: `/, "", cur); sub(/`$/, "", cur); started = 1 }
+        !started || cur == db' > "$part"
+      grep -q "^CREATE DATABASE .*\`$db\`" "$part" || { echo "ERROR: $db is not in this backup" >&2; exit 1; }
+      echo "$(date -Is) mysql $db: drop and restore"
+      m -e "DROP DATABASE IF EXISTS \`$db\`"
+      m < "$part"
+      rm -f "$part"
+      echo "$(date -Is) mysql $db restored: $(m -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$db'") tables"
+    done
+  restore-mongo.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    [ -n "$MONGO_DATABASES" ] || { echo "no MongoDB database to restore"; exit 0; }
+    umask 077
+    printf "password: '%s'\n" "$MONGO_INITDB_ROOT_PASSWORD" > /tmp/mongo-auth.yaml
+    for db in $MONGO_DATABASES; do
+      echo "$(date -Is) mongo $db: drop and restore"
+      DB="$db" mongosh --quiet --nodb --norc --eval '
+        const admin = connect("mongodb://mongo:27017/admin");
+        admin.auth(process.env.MONGO_INITDB_ROOT_USERNAME, process.env.MONGO_INITDB_ROOT_PASSWORD);
+        admin.getSiblingDB(process.env.DB).dropDatabase();'
+      if ! mongorestore --host mongo --port 27017 --username "$MONGO_INITDB_ROOT_USERNAME" --authenticationDatabase admin \
+             --config /tmp/mongo-auth.yaml --archive="/backup/mongo-$db.archive.gz" --gzip --nsInclude "$db.*" \
+             > /tmp/mongorestore.log 2>&1; then
+        tail -n 20 /tmp/mongorestore.log >&2
+        echo "ERROR: mongorestore of $db failed" >&2
+        exit 1
+      fi
+      grep -E "restored successfully" /tmp/mongorestore.log || true
+      echo "$(date -Is) mongo $db restored"
+    done
+    rm -f /tmp/mongo-auth.yaml
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-restore-RESTORE_ID
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/component: restore, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: db-backup, app.kubernetes.io/component: restore, app.kubernetes.io/part-of: citycare, environment: prod }
+    spec:
+      serviceAccountName: db-backup
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: download
+          image: amazon/aws-cli:2.43.5
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "/scripts/download.sh"]
+          env:
+            - { name: BACKUP_BUCKET, value: trainee-30256-citycare-s3-backup1 }
+            - { name: BACKUP_RUN, value: "BACKUP_RUN" }
+            - { name: BACKUP_ROLE_ARN, value: "BACKUP_ROLE_ARN" }
+            - { name: MYSQL_DATABASES, value: "MYSQL_DATABASES" }
+            - { name: MONGO_DATABASES, value: "MONGO_DATABASES" }
+            - { name: AWS_REGION, value: us-east-1 }
+            - { name: HOME, value: /tmp }
+            - { name: TZ, value: Asia/Dhaka }
+          securityContext: &hardened
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts: &mounts
+            - { name: script, mountPath: /scripts, readOnly: true }
+            - { name: backup, mountPath: /backup }
+            - { name: tmp, mountPath: /tmp }
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 192Mi }
+        - name: restore-mysql
+          image: mysql:8.4
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "/scripts/restore-mysql.sh"]
+          env:
+            - { name: MYSQL_DATABASES, value: "MYSQL_DATABASES" }
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: mysql-admin, key: MYSQL_ROOT_PASSWORD } }
+            - { name: HOME, value: /tmp }
+            - { name: TZ, value: Asia/Dhaka }
+          securityContext: *hardened
+          volumeMounts: *mounts
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+      containers:
+        - name: restore-mongo
+          image: mongo:7
+          imagePullPolicy: IfNotPresent
+          command: ["bash", "/scripts/restore-mongo.sh"]
+          env:
+            - { name: MONGO_DATABASES, value: "MONGO_DATABASES" }
+            - name: MONGO_INITDB_ROOT_USERNAME
+              valueFrom: { secretKeyRef: { name: mongo-admin, key: MONGO_INITDB_ROOT_USERNAME } }
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: mongo-admin, key: MONGO_INITDB_ROOT_PASSWORD } }
+            - { name: HOME, value: /tmp }
+            - { name: TZ, value: Asia/Dhaka }
+          securityContext: *hardened
+          volumeMounts: *mounts
+          resources:
+            requests: { cpu: 20m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 384Mi }
+      volumes:
+        - name: script
+          configMap: { name: db-restore-script }
+        - name: backup
+          emptyDir: { sizeLimit: 2Gi }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
