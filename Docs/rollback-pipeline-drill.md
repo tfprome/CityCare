@@ -25,7 +25,7 @@ never reaches PROD. So the test has **two runs**:
 | Run | The bad version | Expected result |
 |---|---|---|
 | **1. Stopped in DEV** | One route returns errors (`GET /api/doctors` → 500) in every environment. | DEV deploys it, the DEV smoke test fails, and DEV is rolled back. The build is red, and PROD is never touched. |
-| **2. Rolled back in PROD** | The health check fails **only in PROD**. PROD sets `NODE_ENV=production`, and DEV doesn't set it. | DEV passes, you approve, and PROD deploys it. The new pod never becomes Ready, so after 300 s PROD is rolled back. The build is red. |
+| **2. Rolled back in PROD** | The health check fails **only in PROD**: it fails when `DRILL_FAIL_HEALTH=on`, and only the PROD ConfigMap sets that. | DEV passes, you approve, and PROD deploys it. The new pod never becomes Ready, so after 300 s PROD is rolled back. The build is red. |
 
 After both runs, **clean up** with a revert PR and one command in DEV.
 
@@ -156,28 +156,39 @@ and the ECR digest of `GOOD`, then closes the tunnel.
 On a new branch from `main`, make **two separate commits**. Clean-up (section 5) reverts only the second one.
 
 1. **Commit 1: revert PR A** (`git revert -m 1 <merge commit of A>`), so the doctors route is correct again.
-2. **Commit 2: the fault.** In `services/appointment-service/src/index.js`, add one check to `healthRoutes`:
+2. **Commit 2: the fault.** It changes two files.
+   In `services/appointment-service/src/index.js`, add one check to `healthRoutes`:
    ```js
      app.use(
        healthRoutes('appointment-service', {
          mysql: () => db.pool.query('SELECT 1'),
          rabbitmq: () => { if (!events.isConnected()) throw new Error('not connected'); },
-         // rollback drill #660905: fails only in PROD (NODE_ENV=production), so DEV passes and PROD rolls back
-         drill: () => { if (process.env.NODE_ENV === 'production') throw new Error('rollback drill #660905: bad release'); },
+         // rollback drill #660905: DRILL_FAIL_HEALTH is set only in the PROD ConfigMap, so DEV passes and PROD rolls back.
+         // (Not NODE_ENV: the Dockerfile sets NODE_ENV=production in every environment.)
+         drill: () => { if (process.env.DRILL_FAIL_HEALTH === 'on') throw new Error('rollback drill #660905: bad release'); },
        })
      );
    ```
+   In `k3s/prod/22-appointment-service.yaml`, add the switch to the ConfigMap `data:`:
+   ```yaml
+     DRILL_FAIL_HEALTH: "on"   # rollback drill #660905: PROD-only fault switch, removed by the clean-up PR
+   ```
+   Do **not** use `NODE_ENV` as the switch. `services/appointment-service/Dockerfile` sets `ENV NODE_ENV=production`,
+   so it is `production` in DEV too, and the fault would stop the release in DEV. Do **not** touch `k3s/dev/`
+   either: that forces a full DEV deploy. A `k3s/prod/` change is safe. `k3s/prod/deploy.sh` re-applies the PROD
+   manifests on every deploy, so the new pod starts with the switch. The old pod keeps the environment it started
+   with.
    In PROD, `/health` now answers 503. `/live` still answers 200, so the pod runs without restarts, but it is
    never **Ready** and never receives traffic.
-3. `npm run lint && npm test` in `services/appointment-service`, then commit. Note this commit's SHA:
-   it is `FAULT_B`, the one commit that clean-up reverts.
+3. `npm run lint && npm test` in `services/appointment-service`, then commit both files together. Note this
+   commit's SHA: it is `FAULT_B`, the one commit that clean-up reverts.
 
 Open a PR titled `refs #660905 drill: health check fails in PROD only (must be rolled back in PROD)` and merge
 it. **Mark: `merged PR B`.** Note the new commit SHA. Call it `BAD`.
 
 ### 4.4 Watch it
 
-1. **Deploy DEV** and **Smoke test DEV** pass. DEV has no `NODE_ENV`, so the bad version looks healthy there.
+1. **Deploy DEV** and **Smoke test DEV** pass. DEV has no `DRILL_FAIL_HEALTH`, so the bad version looks healthy there.
 2. **Approve PROD:** click **Release to PROD**. **Mark: `approved`.**
 3. **Push to ECR:** the bad image is pushed.
 4. **Deploy PROD:** `k3s/prod/deploy.sh` prints `new appointment-service <BAD> sha256:<digest>`. That is the
@@ -210,6 +221,11 @@ it. **Mark: `merged PR B`.** Note the new commit SHA. Call it `BAD`.
    doctors route back. Its build releases nothing.
    The pipeline compares against the last **green** build, and the drill builds were red, so the net change is
    zero. That is expected.
+   If you needed a fix-forward commit for the fault (see section 7), revert that one too, newest first:
+   `git revert --no-edit <fix-forward commit> <FAULT_B>`.
+   PROD keeps the unused `DRILL_FAIL_HEALTH` key in its ConfigMap until the next PROD deploy. That deploy
+   re-applies the manifest without it, and `kubectl apply` removes it. The code no longer reads it, so it does
+   nothing in the meantime.
 2. **DEV still runs the run-2 image** (it passed in DEV). Put DEV back:
    ```bash
    vagrant ssh -c "kubectl -n citycare-dev rollout undo deployment/appointment-service"
@@ -273,8 +289,8 @@ Also log the time you spent on the ticket.
 |---|---|
 | Run 1: Deploy DEV says `Full DEV deploy` | DEV is incomplete, or a `k3s/dev` file changed in the same commit. Abort the build. Fix DEV first, and keep the drill PR to `services/appointment-service/` only. |
 | Run 1 stops at **Lint & unit test** | The test or ESLint caught the change. That is good, but it does not test the rollback. Check that you used the `if (...) throw` form. |
-| Run 2: DEV smoke test fails | The fault also fires in DEV, so `NODE_ENV` is set there. Check `k3s/dev/22-appointment-service.yaml`. |
-| Run 2 reaches **Released to PROD** | The fault did not fire in PROD. Check that the PROD ConfigMap has `NODE_ENV: production` and that the check is inside `healthRoutes`. Then fix forward with PR C. |
+| Run 2: **Deploy DEV** times out (`not ready: appointment-service`, then `DEV rollback`) | The fault also fires in DEV. Check that the check reads `DRILL_FAIL_HEALTH`, not `NODE_ENV` (the Dockerfile sets `NODE_ENV=production` everywhere), and that the key is only in `k3s/prod/`. Keep that build as evidence: it is another bad version stopped in DEV. Then fix forward with a PR that changes the check, and run run 2 again. |
+| Run 2 reaches **Released to PROD** | The fault did not fire in PROD. Check that the PROD ConfigMap has `DRILL_FAIL_HEALTH: "on"` (`kubectl -n citycare-prod get cm appointment-service-config -o yaml`) and that the check is inside `healthRoutes`. Then fix forward with PR C. |
 | The probe shows `000` on **both** endpoints at the same moment | Your network or the internet path, not the release. Say so in the note. |
 | `PROD rollback` says `still not ready after rollback` | Look at `kubectl -n citycare-prod get pods`. Put the good image back by hand with `kubectl -n citycare-prod set image deployment/appointment-service appointment-service=<image from prod-previous.txt>`. |
 | `release-snapshot.sh prod`: `instance ... is 'stopped'` | It is outside 09:00–19:00, or a holiday. |
