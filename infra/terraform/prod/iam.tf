@@ -1,7 +1,8 @@
 # One role per job, each with only the access it needs. Every role carries the trainee
 # permissions boundary (AWS guideline §4); AWS refuses to create a role without it.
 #
-#   role-node       the EC2 instance: SSM agent, ECR pulls, SSM parameters, assume backup/export
+#   role-node       the EC2 instance: SSM agent, ECR pulls, SSM parameters, assume backup/export,
+#                   and the PROD deploy that Jenkins runs on it through SSM Run Command (k3s/prod/node-run.sh)
 #   role-backup     backup CronJob (assumed from the node role; k3s has no IRSA): write backups
 #   role-export     extract CronJob (assumed from the node role): write raw files, read the Databricks token
 #   role-alert      health-alert CronJob (assumed from the node role): publish to the SNS alert topic
@@ -39,12 +40,14 @@ data "aws_iam_policy_document" "node" {
     actions   = ["ecr:GetAuthorizationToken"]
     resources = ["*"]
   }
+  # DescribeImages: k3s/prod/deploy.sh, run on the node, turns the commit SHA tag into a digest.
   statement {
     sid = "EcrPull"
     actions = [
       "ecr:BatchCheckLayerAvailability",
       "ecr:BatchGetImage",
       "ecr:GetDownloadUrlForLayer",
+      "ecr:DescribeImages",
     ]
     resources = local.persistent.ecr_repository_arns
   }
@@ -76,6 +79,23 @@ data "aws_iam_policy_document" "node" {
     sid       = "PublishKubeconfig"
     actions   = ["s3:PutObject"]
     resources = ["${local.persistent.backup_bucket_arn}/${local.kubeconfig_key}"]
+  }
+
+  # The PROD deploy through SSM Run Command (ci/scripts/lib.sh prod_on_node): the node downloads the
+  # deploy bundle that Jenkins uploaded, and the SSM agent (with this role) writes the command output.
+  # node-run.sh uploads the list of images it can roll back to.
+  statement {
+    sid       = "CiBundles"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.persistent.backup_bucket_arn}/ci/bundles/*"]
+  }
+  statement {
+    sid     = "CiResults"
+    actions = ["s3:PutObject"]
+    resources = [
+      "${local.persistent.backup_bucket_arn}/ci/output/*",
+      "${local.persistent.backup_bucket_arn}/ci/runs/*",
+    ]
   }
 }
 

@@ -15,6 +15,11 @@
 # never written to disk. (AWS CLI 2.38 can't read --cli-input-json from a pipe, file:///dev/stdin.) Only the root secrets are stored; deploy.sh derives the
 # per-service connection strings from them, as k3s/dev/deploy.sh does in DEV.
 #
+# Every parameter under the path comes from this script, except databricks-token (entered by hand
+# from Databricks, see data/scripts/extract.sh). New parameters get the Description "Created by
+# infra/scripts/prod-secrets.sh", and every AWS call of this script carries app/citycare-prod-secrets in
+# its user agent (AWS_SDK_UA_APP_ID), so CloudTrail shows which calls came from it.
+#
 # Rotating a DB password: change it in the database first, then overwrite the parameter by hand,
 # then restart the pod. Never change the parameter alone (the Runbook has the steps).
 #
@@ -23,6 +28,7 @@ set -euo pipefail
 
 TRAINEE_ID=${TRAINEE_ID:-30256}
 export AWS_REGION=${AWS_REGION:-us-east-1}
+export AWS_SDK_UA_APP_ID=citycare-prod-secrets   # CloudTrail userAgent: ... app/citycare-prod-secrets
 PATH_PREFIX="/trainee-${TRAINEE_ID}/citycare"
 NAME_PREFIX="trainee-${TRAINEE_ID}-citycare-param"
 
@@ -73,7 +79,7 @@ case "${1:-}" in
     echo "deleted"
     exit 0 ;;
   "") ;;
-  -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
   *) die "unknown option: $1 (see --help)" ;;
 esac
 
@@ -93,8 +99,9 @@ for entry in "${SECRETS[@]}"; do
   fi
 
   # The JSON goes through the temp file, so the value is never on a command line (ps, shell history).
-  printf '{"Name":"%s","Type":"SecureString","Value":"%s","Tier":"Standard","Tags":[%s]}' \
-    "$param" "$(openssl rand -hex "$bytes")" \
+  printf '{"Name":"%s","Description":"%s","Type":"SecureString","Value":"%s","Tier":"Standard","Tags":[%s]}' \
+    "$param" "Created by infra/scripts/prod-secrets.sh; the value is generated here and never in Git" \
+    "$(openssl rand -hex "$bytes")" \
     "$(printf '{"Key":"%s","Value":"%s"},' \
         Name "$NAME_PREFIX-$name" \
         Owner "trainee-$TRAINEE_ID" \

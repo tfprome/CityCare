@@ -52,7 +52,13 @@ You need `aws` v2 with the [Session Manager plugin](https://docs.aws.amazon.com/
 
    The AWS guardrails enforce these names, so they always point to the real resources.
 
-The tunnel and kubeconfig code is in `lib/access.sh`. `deploy.sh` and `ci/scripts/deploy-prod.sh` both source it. Jenkins opens one tunnel and keeps it for the deploy, the smoke test and a possible rollback. `deploy.sh` reuses an open tunnel and closes only a tunnel it opened itself.
+The tunnel and kubeconfig code is in `lib/access.sh`. `deploy.sh` and `k3s/monitoring/deploy.sh` both source it. `deploy.sh` reuses an open tunnel and closes only a tunnel it opened itself.
+
+**Jenkins does not use the tunnel.** Its CI role may not open SSM sessions (trainee permissions boundary), so it runs `deploy.sh` **on the node** through SSM Run Command (`node-run.sh`, see `ci/README.md`, "AWS access"). There, `CITYCARE_ON_NODE=1` puts `lib/access.sh` in node mode:
+- no tunnel;
+- kubectl uses `/etc/rancher/k3s/k3s.yaml`;
+- AWS calls use the node role;
+- the instance ID and public IP come from the instance metadata.
 
 ## Reaching the cluster
 
@@ -77,7 +83,8 @@ The kubeconfig is the k3s admin credential. The trainee IAM user may not use SSM
 | File | Contents |
 |---|---|
 | `00-namespace.yaml` | Namespace `citycare-prod`. Pod Security `baseline` is enforced and `restricted` is reported as warnings. |
-| `lib/access.sh` | Shared helpers: values (env, then Terraform, then the naming rule), SSM tunnel, kubeconfig. |
+| `lib/access.sh` | Shared helpers: values (env, then Terraform, then the naming rule), SSM tunnel, kubeconfig. Node mode for runs on the node. |
+| `node-run.sh` | Runs on the node through SSM Run Command, started by Jenkins: `release` (remember the running images, run `deploy.sh`, roll back on failure), `rollback`, `monitoring`. |
 | `05-storage.yaml` | 3 static PersistentVolumes on the EBS data volume: mongo 4 Gi, mysql 4 Gi, rabbitmq 1 Gi. |
 | `10-mongo.yaml` | MongoDB 7 (StatefulSet). Its init script creates one `readWrite` user per database. |
 | `11-mysql.yaml` | MySQL 8.4 (StatefulSet). Its init script creates one database and one user per service. |

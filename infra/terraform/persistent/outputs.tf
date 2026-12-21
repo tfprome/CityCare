@@ -39,3 +39,13 @@ output "sns_topic_arn" {
 output "data_volume_size" {
   value = aws_ebs_volume.data.size
 }
+
+output "ci_user_name" {
+  description = "IAM user whose access key is the Jenkins credential aws-citycare (create the key by hand)."
+  value       = aws_iam_user.ci.name
+}
+
+output "ci_role_arn" {
+  description = "Role that every AWS call of the pipeline runs as (ci/scripts/lib.sh aws_ci_role)."
+  value       = aws_iam_role.ci.arn
+}

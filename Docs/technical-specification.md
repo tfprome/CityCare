@@ -265,7 +265,7 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 3. **Store.** The image goes to ECR, where its tag can never be overwritten.
 4. **Test copy.** Jenkins deploys that digest to k3s DEV and runs the smoke tests.
 5. **Approve.** The engineer approves in Jenkins.
-6. **Release.** Jenkins opens an SSM tunnel and rolls the **same digest** out to PROD with zero downtime. If the rollout fails, it is undone.
+6. **Release.** Jenkins, as the CI role `trainee-<id>-citycare-role-ci`, runs the PROD deploy **on the node** through SSM Run Command and rolls the **same digest** out with zero downtime. If the rollout or the smoke test fails, it is undone.
 7. **Watch.** Prometheus, Loki and Grafana watch both environments. The CloudWatch alarm, the health-alert CronJob and SNS watch PROD even when the PC is off.
 8. **Protect.** Nightly backups go to S3. Secrets stay in Parameter Store. Only ports 80 and 443 are open.
 9. **Learn from the data.** Each day's changes go to S3 raw and the Databricks Volume, and become the daily business report.
