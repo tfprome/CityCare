@@ -99,6 +99,7 @@ The kubeconfig is the k3s admin credential. The trainee IAM user may not use SSM
 | `50-network-policies.yaml` | Denies all traffic by default, then opens one rule for each path the app uses. |
 | `60-health-alert.yaml` | CronJob: checks `/api/health` every 5 minutes and emails through SNS when the state changes. |
 | `70-db-backup.yaml` | CronJob: `mysqldump` and `mongodump` to S3 at 18:30 on working days (see [Backups](#backups)). `deploy.sh` creates or updates its read-only `backup` users on every run. |
+| `failure-drills.sh` | Failure drills, timed: kill a service pod, kill RabbitMQ, drain and reboot the node, stop and start (see [Failure drills](#failure-drills)). |
 
 Images appear in the manifests as `citycare-prod/<app>`. `deploy.sh` replaces that with `…/trainee-30256-citycare-ecr-<app>@sha256:<digest>`. The role and topic ARNs (`ALERT_ROLE_ARN`, `SNS_TOPIC_ARN`, `BACKUP_ROLE_ARN`) are filled in from `terraform output`.
 
@@ -184,6 +185,22 @@ MongoDB, MySQL and RabbitMQ write to `/var/lib/citycare-data/{mongo,mysql,rabbit
   aws s3 ls s3://trainee-30256-citycare-s3-backup1/db/ --recursive    # what is stored
   ```
 - **Restore:** see #661116 (restore script and rehearsal).
+
+## Failure drills
+
+`failure-drills.sh` breaks one thing on purpose and times how long PROD takes to come back by itself (#661117, BR-06.4). The full guide and the results table are in `Docs/failure-drills.md`.
+
+```bash
+./failure-drills.sh pod          # delete a service pod (--app <name>, default appointment-service)
+./failure-drills.sh rabbitmq     # delete rabbitmq-0
+./failure-drills.sh node         # drain, reboot the instance, uncordon (--no-drain: hard reboot)
+./failure-drills.sh stopstart    # stop and start the instance, like the daily schedule
+./failure-drills.sh daily        # no fault: time this morning's scheduled start
+```
+
+- Run it from your PC, on a weekday before 18:30 and outside pipeline runs. Part of PROD is down during each drill.
+- `node` and `stopstart` open their own SSM tunnel, so close yours first.
+- The report goes to `reports/failure-drills-<time>.md`.
 
 ## Checking it works
 
