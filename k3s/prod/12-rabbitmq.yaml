@@ -34,7 +34,12 @@ spec:
       automountServiceAccountToken: false
       # Time for a clean database shutdown when the node is stopped at night.
       terminationGracePeriodSeconds: 60
+      # Runs as the image's own database user (999), which owns /var/lib/citycare-data/<db> on the node
+      # (user_data). The image's entrypoint then skips its root-only steps (chown, gosu). #661120
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: rabbitmq
@@ -50,8 +55,13 @@ spec:
             - { name: amqp, containerPort: 5672 }
             - { name: management, containerPort: 15672 }
             - { name: metrics, containerPort: 15692 }  # rabbitmq_prometheus (enabled in the image)
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           volumeMounts:
             - { name: data, mountPath: /var/lib/rabbitmq }
+            - { name: tmp, mountPath: /tmp }  # the root filesystem is read-only
           # Cheap probes: without CPU credits the t3a node is throttled to ~0.4 vCPU, and exec probes
           # that start a runtime (Erlang, Node.js) then time out and get healthy pods killed.
           readinessProbe:
@@ -68,6 +78,8 @@ spec:
           resources:
             requests: { cpu: 100m, memory: 256Mi }
             limits: { cpu: 500m, memory: 512Mi }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 16Mi } }
   volumeClaimTemplates:
     - metadata:
         name: data

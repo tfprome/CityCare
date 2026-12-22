@@ -53,7 +53,12 @@ spec:
       automountServiceAccountToken: false
       # Time for a clean database shutdown when the node is stopped at night.
       terminationGracePeriodSeconds: 60
+      # Runs as the image's own database user (999), which owns /var/lib/citycare-data/<db> on the node
+      # (user_data). The image's entrypoint then skips its root-only steps (chown, gosu). #661120
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: mongo
@@ -67,9 +72,14 @@ spec:
             - { name: TZ, value: Asia/Dhaka }
           ports:
             - { name: mongo, containerPort: 27017 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           volumeMounts:
             - { name: data, mountPath: /data/db }
             - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            - { name: tmp, mountPath: /tmp }  # mongod's socket: the root filesystem is read-only
           # Cheap probes: without CPU credits the t3a node is throttled to ~0.4 vCPU, and exec probes
           # that start a runtime (Erlang, Node.js) then time out and get healthy pods killed.
           startupProbe:
@@ -92,6 +102,7 @@ spec:
       volumes:
         - name: init
           configMap: { name: mongo-init }
+        - { name: tmp, emptyDir: { sizeLimit: 16Mi } }
   volumeClaimTemplates:
     - metadata:
         name: data
