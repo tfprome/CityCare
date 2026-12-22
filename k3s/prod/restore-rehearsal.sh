@@ -23,6 +23,7 @@
 # tell users first. Writes made between step 2 and step 5 are lost (that is the point).
 # Needs what restore.sh needs. Env: TRAINEE_ID, AWS_REGION, PROD_K8S_PORT, ... (lib/access.sh).
 set -euo pipefail
+SELF=$(realpath "$0")
 cd "$(dirname "$0")"
 # shellcheck source=lib/access.sh
 source lib/access.sh
@@ -36,7 +37,7 @@ MONGO_ALL=(hcm_auth hcm_patients hcm_notifications)
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,24p' "$0"; }
+usage() { sed -n '2,24p' "$SELF"; }
 now() { date +%s; }
 iso() { date -d "@$1" -Is; }
 
