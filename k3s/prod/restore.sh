@@ -22,6 +22,7 @@
 # is reused. Needs: aws (v2) + session-manager-plugin, kubectl, curl.
 # Env: RESTORE_TIMEOUT (seconds for the Job, default 900), plus the overrides of lib/access.sh.
 set -euo pipefail
+SELF=$(realpath "$0")
 cd "$(dirname "$0")"
 # shellcheck source=lib/access.sh
 source lib/access.sh
@@ -36,7 +37,7 @@ declare -A SERVICE=([hcm_appointments]=appointment-service [hcm_billing]=billing
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,22p' "$0"; }
+usage() { sed -n '2,22p' "$SELF"; }
 now() { date +%s; }
 
 # Complete runs only (those with SHA256SUMS, written last by the backup Job), oldest first.
@@ -90,7 +91,8 @@ if [[ $RUN == latest ]]; then
   RUN=$(list_runs | tail -n 1)
   [[ -n $RUN ]] || die "no backups in s3://$BUCKET/db/ (run one: kubectl -n $NS create job --from=cronjob/db-backup ...)"
 fi
-files=$(aws s3 ls "s3://$BUCKET/db/$RUN/" | awk '{ print $4 }')
+files=$(aws s3 ls "s3://$BUCKET/db/$RUN/" | awk '{ print $4 }') \
+  || die "s3://$BUCKET/db/$RUN/ does not exist or cannot be read (see --list)"
 grep -qx SHA256SUMS <<<"$files" || die "s3://$BUCKET/db/$RUN/ has no SHA256SUMS: not a complete backup (see --list)"
 if ((${#MYSQL_DBS[@]})); then grep -qx mysql.sql.gz <<<"$files" || die "this run has no mysql.sql.gz"; fi
 for db in "${MONGO_DBS[@]}"; do grep -qx "mongo-$db.archive.gz" <<<"$files" || die "this run has no mongo-$db.archive.gz"; done

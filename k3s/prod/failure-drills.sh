@@ -104,6 +104,10 @@ cleanup() {
   if [[ -n $STOPPED ]]; then
     printf 'WARNING: PROD was stopped by this drill and not started again:\n  aws ec2 start-instances --instance-ids %s\n' "$INSTANCE_ID" >&2
   fi
+  if [[ -z ${REPORTED:-} && -s ${ROWS:-/nonexistent} ]]; then
+    write_report "Stopped early: the drills after the last row did not run (see the console for the error)."
+    printf 'Report (stopped early, the drills that ran): %s\n' "$REPORT" >&2
+  fi
   prod_close_tunnel
   rm -rf "$WORK"
 }
@@ -306,6 +310,29 @@ ROWS=$WORK/rows.md
 DETAILS=$WORK/details.md
 : > "$ROWS"
 : > "$DETAILS"
+# write_report: the report, from the rows so far. Also called on exit if the script stops early (a
+# drill that did not recover leaves PROD unready, so the next drill cannot start), so the drills that
+# ran are kept.
+REPORTED=""
+write_report() {
+  {
+    echo "# Failure drills $ID (PROD)"
+    echo
+    echo "Times in seconds from the fault (stopstart and daily: from the start). Recovered = every Deployment and"
+    echo "StatefulSet Ready and 3 \`/api/health\` 200 in a row. Down = how long \`/api/health\` was not 200 for the"
+    echo "prober (one request a second through Traefik), and its failed requests. Data loss = exact row and"
+    echo "document counts of the 5 app databases before and after: a count that went down is a loss. For"
+    echo "rabbitmq also the events the services could not publish while it was down (from their logs)."
+    echo
+    [[ -z ${1:-} ]] || { echo "**$1**"; echo; }
+    echo "| Date | Drill | Fault | Detected | Back | Recovered | Down | Data loss | Result | Notes |"
+    echo "|---|---|---|---|---|---|---|---|---|---|"
+    cat "$ROWS"
+    echo
+    cat "$DETAILS"
+  } > "$REPORT"
+  REPORTED=1
+}
 det() { printf '%s\n' "$@" >> "$DETAILS"; }
 # tl <event> <ms> <fault ms>: one timeline row
 tl() { [[ -n $2 ]] && det "| $1 | $(hms "$2") | +$(s "$3" "$2") s |"; return 0; }
@@ -622,21 +649,7 @@ for d in "${DRILLS[@]}"; do
 done
 
 # ---------------------------------------------------------------- report
-{
-  echo "# Failure drills $ID (PROD)"
-  echo
-  echo "Times in seconds from the fault (stopstart and daily: from the start). Recovered = every Deployment and"
-  echo "StatefulSet Ready and 3 \`/api/health\` 200 in a row. Down = how long \`/api/health\` was not 200 for the"
-  echo "prober (one request a second through Traefik), and its failed requests. Data loss = exact row and"
-  echo "document counts of the 5 app databases before and after: a count that went down is a loss. For"
-  echo "rabbitmq also the events the services could not publish while it was down (from their logs)."
-  echo
-  echo "| Date | Drill | Fault | Detected | Back | Recovered | Down | Data loss | Result | Notes |"
-  echo "|---|---|---|---|---|---|---|---|---|---|"
-  cat "$ROWS"
-  echo
-  cat "$DETAILS"
-} > "$REPORT"
+write_report
 
 step "Done"
 cat "$ROWS"

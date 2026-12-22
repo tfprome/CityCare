@@ -9,7 +9,6 @@ import uuid
 
 import httpx
 import pika
-from pika.exceptions import AMQPError
 
 from . import config
 from .handlers import HANDLERS, send_reminder
@@ -43,8 +42,11 @@ def run_consumer(stop: threading.Event) -> None:
                 if method is None:
                     continue
                 handle_message(channel, method, props, body)
-        except AMQPError as exc:
-            log.warning("RabbitMQ unavailable (%s), retrying in 3s", exc.__class__.__name__)
+        except Exception as exc:
+            # Any error, not only AMQPError: an exception that leaves this loop ends the thread, and
+            # /health stays 503 until the pod is restarted by hand. While rabbitmq-0 is replaced, its
+            # headless Service has no address, so pika raises socket.gaierror, which is not an AMQPError.
+            log.warning("RabbitMQ unavailable (%s: %s), retrying in 3s", exc.__class__.__name__, exc)
             stop.wait(3)
         finally:
             rabbitmq_connected.clear()
