@@ -47,6 +47,11 @@ SECRETS=(
   mysql-exporter-password:24
   mongo-exporter-password:24
   backup-db-password:24
+  rabbitmq-auth-password:24
+  rabbitmq-patient-password:24
+  rabbitmq-appointment-password:24
+  rabbitmq-billing-password:24
+  rabbitmq-notification-password:24
   grafana-admin-password:16
 )
 # Not generated here: databricks-token (comes from Databricks; put it in by hand, see data/scripts/extract.sh).

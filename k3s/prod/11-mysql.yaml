@@ -1,7 +1,8 @@
 # MySQL for appointment-service and billing-service.
 # Credentials come from Secret "mysql-admin", created by deploy.sh from SSM Parameter Store (never stored in this repo).
-# On first start (empty volume) init.sh creates one database and one user per service,
-# with privileges on that database only.
+# On first start (empty volume) init.sh creates one database and one user per service, with only the
+# statements the service runs, on that database only (no DROP, ALTER or GRANT). deploy.sh sets the same
+# grants on every deploy, for volumes made before (#661119, Docs/least-privilege.md).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,9 +18,9 @@ data:
     CREATE DATABASE IF NOT EXISTS hcm_appointments CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
     CREATE DATABASE IF NOT EXISTS hcm_billing CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
     CREATE USER IF NOT EXISTS 'appointment_svc'@'%' IDENTIFIED BY '${APPOINTMENT_DB_PASSWORD}';
-    GRANT ALL PRIVILEGES ON hcm_appointments.* TO 'appointment_svc'@'%';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX, REFERENCES ON hcm_appointments.* TO 'appointment_svc'@'%';
     CREATE USER IF NOT EXISTS 'billing_svc'@'%' IDENTIFIED BY '${BILLING_DB_PASSWORD}';
-    GRANT ALL PRIVILEGES ON hcm_billing.* TO 'billing_svc'@'%';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX, REFERENCES ON hcm_billing.* TO 'billing_svc'@'%';
     FLUSH PRIVILEGES;
     SQL
 ---
@@ -53,7 +54,12 @@ spec:
       automountServiceAccountToken: false
       # Time for a clean database shutdown when the node is stopped at night.
       terminationGracePeriodSeconds: 60
+      # Runs as the image's own database user (999), which owns /var/lib/citycare-data/<db> on the node
+      # (user_data). The image's entrypoint then skips its root-only steps (chown, gosu). #661120
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: mysql
@@ -65,9 +71,16 @@ spec:
             - { name: TZ, value: Asia/Dhaka }
           ports:
             - { name: mysql, containerPort: 3306 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           volumeMounts:
             - { name: data, mountPath: /var/lib/mysql }
             - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            # Socket, pid file and temp files: the root filesystem is read-only.
+            - { name: run, mountPath: /var/run/mysqld }
+            - { name: tmp, mountPath: /tmp }
           # mysqladmin ping exits 0 whenever the server answers, even without credentials,
           # so the probe needs no password.
           # Cheap probes: without CPU credits the t3a node is throttled to ~0.4 vCPU, and exec probes
@@ -89,6 +102,8 @@ spec:
       volumes:
         - name: init
           configMap: { name: mysql-init }
+        - { name: run, emptyDir: { sizeLimit: 16Mi } }
+        - { name: tmp, emptyDir: { sizeLimit: 256Mi } }
   volumeClaimTemplates:
     - metadata:
         name: data
