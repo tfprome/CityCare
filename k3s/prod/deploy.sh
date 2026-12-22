@@ -28,6 +28,7 @@
 #   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod),
 #   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN, BACKUP_ROLE_ARN.
 set -euo pipefail
+shopt -s lastpipe # `printf ... | put_secret` runs put_secret in this shell, so CHANGED_SECRETS is kept
 cd "$(dirname "$0")"
 # shellcheck source=lib/access.sh
 source lib/access.sh
@@ -125,7 +126,9 @@ done
 step "Secrets from SSM Parameter Store ($PARAM_PATH)"
 names=(mongo-root-password auth-db-password patient-db-password notification-db-password
        mysql-root-password appointment-db-password billing-db-password rabbitmq-password
-       jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password backup-db-password)
+       jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password backup-db-password
+       rabbitmq-auth-password rabbitmq-patient-password rabbitmq-appointment-password
+       rabbitmq-billing-password rabbitmq-notification-password)
 declare -A S
 # GetParameters takes at most 10 names per call, so fetch in batches. A failed call stops here with the
 # AWS error, instead of every parameter looking "missing" below.
@@ -143,11 +146,16 @@ for n in "${names[@]}"; do
   [[ -n ${S[$n]:-} ]] || die "SSM parameter $PARAM_PATH/$n is missing. Run infra/scripts/prod-secrets.sh"
 done
 
-# Reads KEY=value lines on stdin and applies them as Secret <name>.
+# Reads KEY=value lines on stdin and applies them as Secret <name>. A Secret whose content changed is
+# listed in CHANGED_SECRETS: a running pod keeps the old values until it restarts (step 7).
+CHANGED_SECRETS=()
 put_secret() {
-  kubectl -n "$NS" create secret generic "$1" --from-env-file=/dev/stdin --dry-run=client -o yaml \
+  local out
+  out=$(kubectl -n "$NS" create secret generic "$1" --from-env-file=/dev/stdin --dry-run=client -o yaml \
     | kubectl label --local -f - -o yaml app.kubernetes.io/part-of=citycare environment=prod \
-    | kubectl apply -f - | sed 's/^/        /'
+    | kubectl apply -f -)
+  printf '%s\n' "$out" | sed 's/^/        /'
+  if [[ $out == *configured* ]]; then CHANGED_SECRETS+=("$1"); fi
 }
 
 printf '%s\n' "MONGO_INITDB_ROOT_USERNAME=root" "MONGO_INITDB_ROOT_PASSWORD=${S[mongo-root-password]}" \
@@ -162,23 +170,25 @@ printf '%s\n' "MYSQL_EXPORTER_PASSWORD=${S[mysql-exporter-password]}" "MONGO_EXP
   | put_secret db-exporters
 printf '%s\n' "BACKUP_DB_PASSWORD=${S[backup-db-password]}" | put_secret db-backup
 
-# Per-service secrets: each service gets only its own database user and the broker URL.
-amqp="amqp://hcm:${S[rabbitmq-password]}@rabbitmq:5672"
-mongo_uri() { echo "mongodb://$1:${S[$2]}@mongo:27017/$3?authSource=$3"; }
-mysql_uri() { echo "mysql://$1:${S[$2]}@mysql:3306/$3"; }
-
-printf '%s\n' "MONGO_URI=$(mongo_uri auth_svc auth-db-password hcm_auth)" "RABBITMQ_URL=$amqp" | put_secret auth-service
-printf '%s\n' "MONGO_URI=$(mongo_uri patient_svc patient-db-password hcm_patients)" "RABBITMQ_URL=$amqp" | put_secret patient-service
-printf '%s\n' "MONGO_URI=$(mongo_uri notification_svc notification-db-password hcm_notifications)" "RABBITMQ_URL=$amqp" | put_secret notification-service
-printf '%s\n' "MYSQL_URI=$(mysql_uri appointment_svc appointment-db-password hcm_appointments)" "RABBITMQ_URL=$amqp" | put_secret appointment-service
-printf '%s\n' "MYSQL_URI=$(mysql_uri billing_svc billing-db-password hcm_billing)" "RABBITMQ_URL=$amqp" | put_secret billing-service
-# Kept until the exporters' and the backup's database users are set (step 6), then dropped too.
+# Kept until the exporters', the backup's and the services' users are set (step 6), then dropped too.
 declare -A EXPORTER=([mysql]=${S[mysql-exporter-password]} [mongo]=${S[mongo-exporter-password]})
 BACKUP_DB_PASSWORD=${S[backup-db-password]}
-unset amqp S
 
 # ---------------------------------------------------------------- 6. infrastructure
 step "Databases, broker and mail sink"
+# The databases run as their image's user 999 instead of starting as root (#661120). On volumes made
+# before, the old root entrypoints gave every file to 999 already; any file that is not is given to 999
+# now, while the old container still runs as root, so the new one can open it. Nothing to do afterwards.
+for entry in mysql-0:mysql:/var/lib/mysql mongo-0:mongo:/data/db rabbitmq-0:rabbitmq:/var/lib/rabbitmq; do
+  IFS=: read -r pod ctr dir <<<"$entry"
+  kubectl -n "$NS" get pod "$pod" >/dev/null 2>&1 || continue
+  [[ $(kubectl -n "$NS" exec "$pod" -c "$ctr" -- id -u) == 0 ]] || continue
+  n=$(kubectl -n "$NS" exec "$pod" -c "$ctr" -- sh -c "find $dir ! -uid 999 -o ! -gid 999 | wc -l")
+  if ((n > 0)); then
+    kubectl -n "$NS" exec "$pod" -c "$ctr" -- chown -R 999:999 "$dir"
+    echo "$pod: $n files under $dir given to 999"
+  fi
+done
 apply 10-mongo.yaml 11-mysql.yaml 12-rabbitmq.yaml 13-mailhog.yaml
 for sts in "${STATEFULSETS[@]}"; do kubectl -n "$NS" rollout status "statefulset/$sts" --timeout=300s; done
 kubectl -n "$NS" rollout status deployment/mailhog --timeout=180s
@@ -231,9 +241,66 @@ echo "mongo   backup user ok"
 unset BACKUP_DB_PASSWORD
 apply 70-db-backup.yaml
 
+# Least privilege for the services (#661119, Docs/least-privilege.md). The users exist since the init
+# scripts; their rights are reset here on every deploy, so PROD volumes made before this change match too.
+# MySQL: the statements the services run on their own schema and nothing more. CREATE, INDEX and REFERENCES
+# are for the CREATE TABLE IF NOT EXISTS (indexes, foreign keys) each service runs when it starts; no DROP,
+# ALTER or GRANT. The GRANT before the REVOKE makes sure there is a grant to revoke.
+step "Service users: MySQL grants and RabbitMQ users"
+SVC_GRANTS="SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX, REFERENCES"
+for pair in appointment_svc:hcm_appointments billing_svc:hcm_billing; do
+  printf '%s\n' \
+    "GRANT ${SVC_GRANTS} ON ${pair#*:}.* TO '${pair%%:*}'@'%';" \
+    "REVOKE ALL PRIVILEGES ON ${pair#*:}.* FROM '${pair%%:*}'@'%';" \
+    "GRANT ${SVC_GRANTS} ON ${pair#*:}.* TO '${pair%%:*}'@'%';"
+done | kubectl -n "$NS" exec -i mysql-0 -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 --protocol=TCP' \
+  || die "could not set the MySQL service users' grants"
+echo "mysql   appointment_svc, billing_svc: ${SVC_GRANTS}"
+
+# RabbitMQ: one user per service instead of the shared administrator "hcm" (kept for operations only).
+# Each may declare, publish to and bind from the hcm.events exchange, and declare, bind and consume only
+# the queues named after itself (<service>.<...>). Created or password-reset, rights set, no tags (no
+# management UI). The passwords go in on stdin, never on a command line (add_user and change_password
+# read it there; with -q they wait forever, so they run without it).
+RABBIT_USERS_SH='
+set -e
+users=$(rabbitmqctl -q list_users </dev/null | awk "NR > 1 { print \$1 }")
+while read -r user svc pw; do
+  if printf "%s\n" "$users" | grep -qx "$user"; then
+    printf "%s\n" "$pw" | rabbitmqctl change_password "$user" >/dev/null
+  else
+    printf "%s\n" "$pw" | rabbitmqctl add_user "$user" >/dev/null
+  fi
+  re="^(hcm\\.events|$svc\\..*)\$"
+  rabbitmqctl -q set_permissions -p / "$user" "$re" "$re" "$re" </dev/null >/dev/null
+  rabbitmqctl -q set_user_tags "$user" </dev/null >/dev/null
+  echo "rabbitmq $user: $re"
+done'
+for svc in auth patient appointment billing notification; do
+  printf '%s %s %s\n' "${svc}_svc" "${svc}-service" "${S[rabbitmq-${svc}-password]}"
+done | kubectl -n "$NS" exec -i rabbitmq-0 -c rabbitmq -- sh -c "$RABBIT_USERS_SH" \
+  || die "could not create the RabbitMQ service users"
+
+# Per-service secrets, written now that the users exist: each service gets only its own database user
+# and its own broker user.
+mongo_uri() { echo "mongodb://$1:${S[$2]}@mongo:27017/$3?authSource=$3"; }
+mysql_uri() { echo "mysql://$1:${S[$2]}@mysql:3306/$3"; }
+amqp_uri() { echo "amqp://$1_svc:${S[rabbitmq-$1-password]}@rabbitmq:5672"; }
+printf '%s\n' "MONGO_URI=$(mongo_uri auth_svc auth-db-password hcm_auth)" "RABBITMQ_URL=$(amqp_uri auth)" | put_secret auth-service
+printf '%s\n' "MONGO_URI=$(mongo_uri patient_svc patient-db-password hcm_patients)" "RABBITMQ_URL=$(amqp_uri patient)" | put_secret patient-service
+printf '%s\n' "MONGO_URI=$(mongo_uri notification_svc notification-db-password hcm_notifications)" "RABBITMQ_URL=$(amqp_uri notification)" | put_secret notification-service
+printf '%s\n' "MYSQL_URI=$(mysql_uri appointment_svc appointment-db-password hcm_appointments)" "RABBITMQ_URL=$(amqp_uri appointment)" | put_secret appointment-service
+printf '%s\n' "MYSQL_URI=$(mysql_uri billing_svc billing-db-password hcm_billing)" "RABBITMQ_URL=$(amqp_uri billing)" | put_secret billing-service
+unset S
+
 # ---------------------------------------------------------------- 7. applications
 step "Applications, ingress, autoscaling, network policies and health alert"
 apply 2*-*.yaml 30-*.yaml 31-*.yaml 40-ingress.yaml 45-hpa.yaml 50-network-policies.yaml 60-health-alert.yaml
+
+# A service whose Secret changed (a new password or broker user) restarts to read it.
+for app in "${CHANGED_SECRETS[@]}"; do
+  if [[ " ${APPS[*]} " == *" $app "* ]]; then kubectl -n "$NS" rollout restart "deployment/$app"; fi
+done
 
 failed=()
 for app in "${APPS[@]}"; do
