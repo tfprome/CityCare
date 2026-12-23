@@ -1,9 +1,12 @@
 # Databricks Asset Bundle for the CityCare daily data flow.
-# Today: the data path test (WBS 1.4.2). Later: bronze/silver/gold job and dashboard (WBS 4.3.2).
+# The daily report job (bronze -> silver -> gold) and its dashboard (#661126, Docs/data-pipeline.md), and
+# the first data path test (WBS 1.4.2). k3s/prod/72-data-extract.yaml uploads the files and starts the job.
 #
-#   databricks bundle validate
-#   databricks bundle deploy                                 # creates schema, volume and job
-#   databricks bundle run path_test --params date=YYYY-MM-DD
+#   databricks bundle validate --profile citycare
+#   databricks bundle deploy --profile citycare
+#   databricks bundle run daily_report --params date=YYYY-MM-DD --profile citycare      # rerun one day
+#
+# The target stays "dev" (the only workspace): renaming it would orphan what is deployed.
 
 bundle:
   name: citycare-data
@@ -14,12 +17,22 @@ targets:
     workspace:
       host: https://dbc-1435ddca-f980.cloud.databricks.com # replace with your Free Edition workspace URL
 
+variables:
+  warehouse_id:
+    description: The Free Edition SQL warehouse, for the dashboard
+    lookup:
+      warehouse: Serverless Starter Warehouse
+
 resources:
   schemas:
     citycare:
       catalog_name: workspace
       name: citycare
       comment: CityCare daily business data
+    citycare_test:
+      catalog_name: workspace
+      name: citycare_test
+      comment: Failure tests of the daily report job, never real data
 
   volumes:
     raw:
@@ -28,8 +41,53 @@ resources:
       name: raw
       volume_type: MANAGED
       comment: Daily raw exports pushed from the platform (<table>/date=YYYY-MM-DD/)
+    raw_test:
+      catalog_name: workspace
+      schema_name: ${resources.schemas.citycare_test.name}
+      name: raw
+      volume_type: MANAGED
+      comment: Made-up raw files for failure tests
 
   jobs:
+    daily_report:
+      name: citycare-daily-report   # 72-data-extract.yaml finds the job by this name
+      description: Cleans and checks one day of raw data and builds the daily business report
+      parameters:
+        - name: date
+          default: ""
+        - name: schema
+          default: citycare
+        # Why a working day has no records (a holiday, for example). Without it an empty day fails.
+        - name: allow_empty_reason
+          default: ""
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      timeout_seconds: 1800
+      email_notifications:
+        on_failure:
+          - ${workspace.current_user.userName}
+      tasks:
+        # No automatic retries: a failed data check fails again, and each run uses the daily quota.
+        - task_key: bronze
+          disable_auto_optimization: true
+          notebook_task:
+            notebook_path: ./src/bronze.py
+        - task_key: silver
+          disable_auto_optimization: true
+          depends_on:
+            - task_key: bronze
+          notebook_task:
+            notebook_path: ./src/silver.py
+            base_parameters:
+              run_id: "{{job.run_id}}"
+        - task_key: gold
+          disable_auto_optimization: true
+          depends_on:
+            - task_key: silver
+          notebook_task:
+            notebook_path: ./src/gold.py
+
     path_test:
       name: citycare-path-test
       parameters:
@@ -39,3 +97,11 @@ resources:
         - task_key: read_raw
           notebook_task:
             notebook_path: ./src/path_test.py
+
+  dashboards:
+    daily_dashboard:
+      display_name: CityCare daily business report
+      file_path: ./dashboards/daily_report.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: workspace
+      dataset_schema: ${resources.schemas.citycare.name}
