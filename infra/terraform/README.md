@@ -77,7 +77,7 @@ cd ../persistent              && terraform init -migrate-state && terraform appl
 #                                confirm the SNS subscription email AWS sends you
 cd ../../..                   && infra/scripts/prod-secrets.sh
 cd infra/terraform/prod       && terraform init && terraform apply
-# then: k3s/prod/deploy.sh over the SSM tunnel (output kubectl_tunnel)
+# then the first release: Jenkins with BUILD_ALL=true (ci/README.md). Later, `make up-prod` does server and app.
 ```
 
 **Jenkins' AWS key (once, after the `persistent` apply).** `persistent/iam-ci.tf` creates the user `trainee-30256-citycare-user-ci`, which may only assume the role `trainee-30256-citycare-role-ci`. Jenkins does every AWS call as that role (`ci/README.md`, "AWS access"). The access key is created by hand, so its secret never goes into the Terraform state:
@@ -88,7 +88,7 @@ vagrant provision --provision-with jenkins
 ```
 Your personal key stays on your PC only (Terraform, `deploy.sh` by hand, the probes). It must not be in `vagrant/.env`: the role trusts only the CI user, and the pipeline stops if the Jenkins key belongs to anyone else. Switch Jenkins to the CI key **before** applying a trust change, so no build is left without a working key.
 
-**Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only (`make destroy-prod`, `make up-prod`). Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it. On every boot the node uploads its k3s kubeconfig to `s3://<backup bucket>/k3s/kubeconfig.yaml` (node role: `s3:PutObject` on that one key). That is how `k3s/prod/deploy.sh` reaches the cluster from your PC without SSM Run Command, which the trainee user may not use. Jenkins uses Run Command instead, as the CI role, which the boundary allows. Its deploy runs on the node.
+**Rebuild drill (BR-02.3):** `terraform destroy` then `terraform apply` in `prod/` only (`make rebuild-prod`, or `make destroy-prod` and `make up-prod`). Data volume, images, buckets, alerts and secrets stay. `user_data` sees the volume already has a filesystem and does not format it. On every boot the node uploads its k3s kubeconfig to `s3://<backup bucket>/k3s/kubeconfig.yaml` (node role: `s3:PutObject` on that one key). That is how `k3s/prod/deploy.sh` reaches the cluster from your PC without SSM Run Command, which the trainee user may not use. Jenkins uses Run Command instead, as the CI role, which the boundary allows. Its deploy runs on the node.
 
 **Handover (destroy everything):**
 1. `terraform destroy` in `prod/`.
@@ -109,13 +109,19 @@ Your personal key stays on your PC only (Terraform, `deploy.sh` by hand, the pro
 
 ## Rebuild drill, timed (BR-02.3)
 
-It proves 3 things: the server is replaced from code, the app comes back with the **same images**, and the **data survives**. `infra/scripts/prod-rebuild-drill.sh` records the evidence in `reports/rebuild-drill/<run id>/`. Run it on a weekday before 19:00 Asia/Dhaka (the schedule stops the server then), and when `main` is at the commit PROD runs (`before` checks this).
+It proves 3 things: the server is replaced from code, the app comes back with the **same images**, and the **data survives**. `infra/scripts/prod-rebuild-drill.sh` records the evidence in `reports/rebuild-drill/<run id>/`. Run it on a weekday before 19:00 Asia/Dhaka (the schedule stops the server then), and not around 09:30 (daily extract) or 18:30 (backup). PROD is down from the destroy until the smoke test.
 
 1. In the PROD UI, log in as a patient and **book a test appointment**.
-2. `make drill-before`: records the instance, data volume, the ECR digest of each service and the test appointment (IDs, date, time and status only). It asks you to confirm the appointment.
-3. `make drill-rebuild`: writes **START**, runs `terraform destroy` and `terraform apply` in `prod/` (answer `yes` to each), then waits for the new node (SSM agent online, new kubeconfig in S3, node Ready).
-4. Jenkins: job `citycare` → *Build with Parameters* → **`BUILD_ALL=true`** → **Release to PROD**. The SHA is already in ECR, so nothing is pushed again and PROD gets the same digests. DEV gets them too, because `build.sh` pulls a SHA that is already in ECR instead of building it again.
-5. `make drill-after`: waits until all 7 services and 3 data stores are Ready, writes **END**, compares with step 2 and writes `summary.md`: PASS/FAIL per claim, the timestamps and the rebuild time. Paste it into Redmine.
+2. **`make rebuild-prod`**. It asks for the smoke test login, whether the newest appointment is yours, and Terraform's `yes` for the destroy. The three steps can also be run one by one:
+   - `make drill-before`: records the instance, data volume, CronJobs, the ECR digest of each service and the test appointment (IDs, date, time and status only), and takes a fresh database backup.
+   - `make drill-rebuild`: checks first, while the old server still runs, that the images are in ECR, the secrets are in SSM and PROD passes its smoke test. Then it writes **START**, destroys `prod/`, and runs `infra/scripts/prod-up.sh`: server, application, monitoring, smoke test (**END**). If it stops halfway, run it again: it continues.
+   - `make drill-after`: compares with the first step and writes `summary.md`: PASS/FAIL per claim, the time of each step and the rebuild time. Paste it into Redmine.
+
+**Which images come back?** The ones PROD ran, by digest, not `main`: services are released one by one, so they come from different commits. Every deploy and rollback saves the list to `s3://<backup bucket>/ci/runs/current/images.txt`, which does not expire. Nothing is built, and Jenkins is not needed.
+
+**The server is already gone?** `make up-prod` brings everything back from that list. `infra/scripts/prod-up.sh --check` only checks and changes nothing.
+
+**Not brought back:** the history of metrics and logs, and Alertmanager silences (they are on the root disk, not the data volume). The public IP changes, as at every start. If the data volume itself is lost, restore the last backup afterwards (`Docs/restore-rehearsal.md`).
 
 ## Notes
 - Ingress is limited to `allowed_ingress_cidrs` in `prod/terraform.tfvars` (the office IP while building). Set `["0.0.0.0/0"]` and apply before the checkpoint and the final demo. There is no public health probe (Lambda) for this reason. The in-cluster `health-alert` CronJob checks the app from inside. Known gap: k3s itself down on a healthy server isn't reported while the PC is off.

@@ -7,6 +7,8 @@
 #   prod_kubeconfig           downloads $PROD_KUBECONFIG from S3, exports KUBECONFIG and checks kubectl
 #   prod_close_tunnel         closes the tunnel, only if prod_open_tunnel opened it
 #   prod_public_ip            prints the node's public IP (it changes at every start)
+#   prod_images               prints what PROD runs: "commit <sha>" and one "<service> sha256:<digest>" per service
+#   prod_save_images          keeps that list in $PROD_IMAGES_S3_URI, for a rebuild (infra/scripts/prod-up.sh)
 #
 # Node mode (CITYCARE_ON_NODE=1): the scripts run ON the PROD node, as Jenkins does through SSM Run
 # Command (k3s/prod/node-run.sh). Its CI role may not open SSM sessions (trainee permissions boundary).
@@ -32,6 +34,10 @@ PROD_K8S_PORT=${PROD_K8S_PORT:-16443}
 PROD_KUBECONFIG=${PROD_KUBECONFIG:-$HOME/.kube/citycare-prod.yaml}
 TF_DIR=${TF_DIR:-$PROD_LIB_DIR/../../../infra/terraform/prod}
 KUBECONFIG_S3_URI=${KUBECONFIG_S3_URI:-s3://${PREFIX}-s3-backup1/k3s/kubeconfig.yaml}
+# What PROD runs now. Services are released one by one, so no single commit tag describes PROD. Written after
+# every deploy and rollback; it outlives the server, so a rebuild works even when the old one is dead.
+PROD_IMAGES_S3_URI=${PROD_IMAGES_S3_URI:-s3://${PREFIX}-s3-backup1/ci/runs/current/images.txt}
+PROD_APPS=(auth-service patient-service appointment-service billing-service notification-service api-gateway frontend)
 PROD_TUNNEL_PID=""
 
 _prod_die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -123,7 +129,7 @@ prod_open_tunnel() {
   aws ssm start-session --target "$INSTANCE_ID" --document-name AWS-StartPortForwardingSession \
     --parameters "portNumber=6443,localPortNumber=$PROD_K8S_PORT" </dev/null >/dev/null 2>&1 &
   PROD_TUNNEL_PID=$!
-  for _ in $(seq 1 30); do _prod_port_open && break; sleep 1; done
+  for _ in $(seq 1 60); do _prod_port_open && break; sleep 1; done
   _prod_port_open || _prod_die "the SSM tunnel did not open (is the SSM agent online? aws ssm describe-instance-information)"
   echo "tunnel opened on 127.0.0.1:$PROD_K8S_PORT (pid $PROD_TUNNEL_PID)"
 }
@@ -172,4 +178,35 @@ prod_public_ip() {
     aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
       --query 'Reservations[0].Instances[0].PublicIpAddress' --output text
   fi
+}
+
+# Needs kubectl access. Returns 1 when a service does not run an ECR image by digest. The commit is the one
+# whose manifests were deployed last (deploy.sh keeps it as an annotation on the namespace).
+prod_images() {
+  local app img commit
+  commit=$(kubectl get namespace citycare-prod -o jsonpath='{.metadata.annotations.citycare/deployed-commit}' 2>/dev/null || true)
+  echo "commit ${commit:-unknown}"
+  for app in "${PROD_APPS[@]}"; do
+    img=$(kubectl -n citycare-prod get deployment "$app" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+    [[ $img =~ @(sha256:[0-9a-f]{64})$ ]] || { echo "$app does not run an ECR image by digest" >&2; return 1; }
+    echo "$app ${BASH_REMATCH[1]}"
+  done
+}
+
+# Never fails a deploy: PROD runs fine without the list, only a rebuild needs it.
+prod_save_images() {
+  local list
+  if list=$(prod_images) && aws s3 cp --only-show-errors - "$PROD_IMAGES_S3_URI" <<<"$list"; then
+    echo "image list saved to $PROD_IMAGES_S3_URI"
+  else
+    echo "WARNING: could not save the list of running images to $PROD_IMAGES_S3_URI" >&2
+  fi
+}
+
+# The login of the PROD smoke test, from the environment or typed in. Exported for this run only.
+prod_ask_smoke_login() {
+  if [[ -z ${SMOKE_USER:-} ]]; then read -r -p "Smoke test login (admin email): " SMOKE_USER; fi
+  if [[ -z ${SMOKE_PASSWORD:-} ]]; then read -r -s -p "Smoke test password: " SMOKE_PASSWORD; echo; fi
+  [[ -n $SMOKE_USER && -n $SMOKE_PASSWORD ]] || _prod_die "the smoke test needs a login (SMOKE_USER, SMOKE_PASSWORD)"
+  export SMOKE_USER SMOKE_PASSWORD
 }

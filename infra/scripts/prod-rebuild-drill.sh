@@ -3,17 +3,21 @@
 # that the app comes back with the same images and that no data is lost. Timed.
 #
 #   0. Create a test appointment in the PROD UI (log in as a patient and book one).
-#   1. infra/scripts/prod-rebuild-drill.sh before    record the server, volume, images and the test appointment
-#   2. infra/scripts/prod-rebuild-drill.sh rebuild   START; terraform destroy + apply of prod/ only; wait for the node
-#   3. Jenkins: run job citycare with BUILD_ALL=true, then click "Release to PROD"
-#   4. infra/scripts/prod-rebuild-drill.sh after     wait for all pods; END; compare; write summary.md
+#   1. infra/scripts/prod-rebuild-drill.sh before    record the server, volume, images and the test
+#                                                    appointment; take a fresh database backup
+#   2. infra/scripts/prod-rebuild-drill.sh rebuild   check everything first; START; terraform destroy of
+#                                                    prod/ only; then prod-up.sh: server, application,
+#                                                    monitoring, smoke test; END
+#   3. infra/scripts/prod-rebuild-drill.sh after     compare; write summary.md
+#   `make rebuild-prod` runs all three. If "rebuild" fails halfway, run it again: it continues.
 #
 # Evidence goes to reports/rebuild-drill/<run id>/ (git-ignored): before.txt, rebuild.txt, after.txt and
 # summary.md (PASS/FAIL per claim, START, END and the duration), ready to paste into Redmine.
 #
 # What is compared:
 #   server replaced  the instance ID changed; the data volume ID is the same and attached to the new instance
-#   app is back      all 7 Deployments and 3 StatefulSets Ready; every service runs the same ECR digest
+#   app is back      all 7 Deployments and 3 StatefulSets Ready; every service runs the same ECR digest;
+#                    the same CronJobs; monitoring Ready; the smoke test passed
 #   data survived    the test appointment row is unchanged; the appointment count did not go down
 # Only IDs, dates, times and status of the appointment are recorded, never names, emails or notes.
 # The MySQL root password stays inside the pod (MYSQL_PWD from its own env), never on this machine.
@@ -27,7 +31,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 source "$REPO_ROOT/k3s/prod/lib/access.sh"
 
 NS=citycare-prod
-APPS=(auth-service patient-service appointment-service billing-service notification-service api-gateway frontend)
+APPS=("${PROD_APPS[@]}")
 STATEFULSETS=(mongo mysql rabbitmq)
 PROD_TF="$REPO_ROOT/infra/terraform/prod"
 PERSISTENT_TF="$REPO_ROOT/infra/terraform/persistent"
@@ -91,6 +95,7 @@ snapshot() {
     put "$f" "digest_$app" "$digest"
     put "$f" "tag_$app" "$tag"
   done
+  put "$f" cronjobs "$(kubectl -n "$NS" get cronjobs -o jsonpath='{.items[*].metadata.name}')"
   put "$f" appointments_count "$(sql 'SELECT COUNT(*) FROM appointments')"
   put "$f" appointments_max_id "$(sql 'SELECT COALESCE(MAX(id),0) FROM appointments')"
 }
@@ -112,9 +117,26 @@ wait_ready() { # <timeout minutes>
   done
 }
 
+# Runs the backup CronJob now and waits for it.
+fresh_backup() {
+  local job t ok failed
+  job="db-backup-rebuild-$(date +%s)"
+  kubectl -n "$NS" create job --from=cronjob/db-backup "$job"
+  t=$(now)
+  while :; do
+    ok=0 failed=0
+    IFS=, read -r ok failed < <(kubectl -n "$NS" get job "$job" -o jsonpath='{.status.succeeded},{.status.failed}{"\n"}' 2>/dev/null) || true
+    ((${ok:-0} >= 1)) && break
+    ((${failed:-0} == 0)) || die "the backup failed: kubectl -n $NS logs job/$job --all-containers"
+    (($(now) - t < 900)) || die "the backup did not finish in 15 minutes"
+    sleep 5
+  done
+  put "$1" backup_job "$job"
+}
+
 # ---------------------------------------------------------------- before
 cmd_before() {
-  local id dir f main_sha tag app test_id
+  local id dir f test_id
   id=$(date -u +%Y%m%d-%H%M%S)
   dir="$DRILL_ROOT/$id"; mkdir -p "$dir"; f="$dir/before.txt"
   echo "$id" > "$DRILL_ROOT/current"
@@ -123,15 +145,10 @@ cmd_before() {
   put "$f" time "$(now)"
   snapshot "$f"
 
-  step "Same images after the rebuild?"
-  git -C "$REPO_ROOT" fetch --quiet origin main
-  main_sha=$(git -C "$REPO_ROOT" rev-parse --short=12 origin/main)
-  put "$f" main_sha "$main_sha"
-  for app in "${APPS[@]}"; do
-    tag=$(get "$f" "tag_$app")
-    [[ $tag == "$main_sha" ]] || die "$app runs $tag, but main is at $main_sha. The BUILD_ALL run would release main, not the images PROD runs now. Release main to PROD first (or wait for a quiet main), then start again."
-  done
-  echo "  every service runs $main_sha, the head of main: the pipeline will deploy the same ECR digests"
+  step "Images to bring back"
+  prod_images > "$dir/images.txt" || die "PROD must run ECR images by digest"
+  sed 's/^/  /' "$dir/images.txt"
+  prod_save_images
 
   step "Test appointment"
   test_id=$(get "$f" appointments_max_id)
@@ -142,68 +159,63 @@ cmd_before() {
   [[ $ok == [yY]* ]] || die "book a test appointment in the PROD UI, then run '$0 before' again"
   put "$f" test_id "$test_id"
   put "$f" test_row "$(sql "SELECT $APPT_COLS FROM appointments WHERE id=$test_id" | tr '\t' ' ')"
+
+  step "Fresh database backup (the data disk is kept; this is the safety net)"
+  fresh_backup "$f"
   echo
   echo "Next: $0 rebuild"
 }
 
 # ---------------------------------------------------------------- rebuild
+# Is the server still in the Terraform state?
+server_exists() { grep -qx aws_instance.app <<<"$(terraform -chdir="$PROD_TF" state list 2>/dev/null)"; }
+
 cmd_rebuild() {
-  local dir f start vol new key_time deadline
-  dir=$(run_dir); f="$dir/rebuild.txt"
-  [[ -s $dir/before.txt ]] || die "no snapshot in $dir. Run: $0 before"
-  [[ ! -s $f ]] || die "this drill was already rebuilt ($f). Next: $0 after"
+  local dir b f
+  dir=$(run_dir); b="$dir/before.txt"; f="$dir/rebuild.txt"
+  [[ -n $(get "$b" backup_job) ]] || die "'before' did not finish in $dir. Run: $0 before"
+  [[ ! -s $f || -z $(get "$f" smoke_ok) ]] || die "this drill was already rebuilt ($f). Next: $0 after"
   command -v terraform >/dev/null || die "'terraform' is not installed"
+  prod_ask_smoke_login
 
-  start=$(now)
-  put "$f" start "$start"
-  step "START $(stamp "$start"): terraform destroy of prod/ (answer 'yes')"
-  terraform -chdir="$PROD_TF" destroy
-  put "$f" destroyed "$(now)"
+  if [[ -s $f && -n $(get "$f" destroyed) ]]; then
+    step "Continuing: the old server is already destroyed"
+  else
+    # Everything that could stop the rebuild is checked while the old server still runs.
+    bash "$REPO_ROOT/infra/scripts/prod-up.sh" --check --images "$dir/images.txt"
+    # A destroy that stopped halfway has START already and no app to test.
+    if [[ ! -s $f ]]; then
+      step "Smoke test of the old server (also proves that the login works)"
+      unset INSTANCE_ID; prod_resolve
+      SMOKE_ENV=prod-before bash "$REPO_ROOT/ci/scripts/smoke-test.sh" "http://$(prod_public_ip)" \
+        || die "PROD is not healthy, or the login is wrong. Nothing was destroyed"
+      put "$f" start "$(now)"
+    fi
+    step "START $(stamp "$(get "$f" start)"): terraform destroy of prod/ (answer 'yes'). PROD goes down"
+    if ! terraform -chdir="$PROD_TF" destroy; then
+      # Answered "no", or stopped before the server was touched: no drill has started.
+      if server_exists; then rm -f "$f"; die "the server was not destroyed. Run '$0 rebuild' to try again"; fi
+      die "the destroy did not finish. Run '$0 rebuild' again: it continues"
+    fi
+    put "$f" destroyed "$(now)"
+  fi
 
-  step "terraform apply of prod/ (answer 'yes')"
-  terraform -chdir="$PROD_TF" apply
-  put "$f" applied "$(now)"
-
-  new=$(terraform -chdir="$PROD_TF" output -raw instance_id)
-  put "$f" instance_id "$new"
-  vol=$(volume_id)
-  put "$f" volume_attached_to "$(volume_attached_to "$vol")"
-
-  step "Waiting for the new node (SSM agent online, kubeconfig uploaded after START)"
-  deadline=$(( $(now) + 15 * 60 ))
-  until [[ $(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$new" \
-             --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null) == Online ]]; do
-    (( $(now) < deadline )) || die "the SSM agent of $new is not online after 15 minutes: aws ec2 get-console-output --instance-id $new --latest"
-    sleep 20
-  done
-  echo "  SSM agent online"
-  until key_time=$(aws s3api head-object --bucket "${PREFIX}-s3-backup1" --key k3s/kubeconfig.yaml \
-                     --query LastModified --output text 2>/dev/null) \
-        && (( $(date -d "$key_time" +%s) > start )); do
-    (( $(now) < deadline )) || die "the new node did not upload its kubeconfig: on the node, systemctl status citycare-kubeconfig-publish"
-    sleep 20
-  done
-  echo "  kubeconfig uploaded $key_time"
-
-  connect   # resolves the new instance from terraform output
-  kubectl wait --for=condition=Ready node --all --timeout=600s
-  put "$f" node_ready "$(now)"
+  TIMES_FILE="$f" bash "$REPO_ROOT/infra/scripts/prod-up.sh" --yes --images "$dir/images.txt" \
+    || die "the rebuild stopped (see above). Fix the cause, then run '$0 rebuild' again: it continues"
   echo
-  echo "Next: Jenkins job citycare -> Build with Parameters -> BUILD_ALL=true -> Release to PROD."
-  echo "Then: $0 after"
+  echo "Next: $0 after"
 }
 
 # ---------------------------------------------------------------- after
 cmd_after() {
-  local dir b r f s end start dur app pass ok1 ok2 ok3 test_id row count
+  local dir b r f s end start dur app pass ok1 ok2 ok3 ok4 ok5 test_id row count dep
   dir=$(run_dir); b="$dir/before.txt"; r="$dir/rebuild.txt"; f="$dir/after.txt"; s="$dir/summary.md"
-  [[ -s $r ]] || die "no rebuild recorded in $dir. Run: $0 rebuild"
+  [[ -s $r && -n $(get "$r" smoke_ok) ]] || die "the rebuild in $dir is not finished. Run: $0 rebuild"
   connect
 
-  step "Waiting until every service and data store is Ready (up to 30 min)"
-  wait_ready 30 || echo "WARNING: not everything is Ready; the summary shows FAIL"
-  end=$(now)
-  put "$f" end "$end"
+  step "Is every service and data store Ready?"
+  wait_ready 5 || echo "WARNING: not everything is Ready; the summary shows FAIL"
+  end=$(get "$r" smoke_ok)   # END: the rebuilt PROD passed its smoke test
   snapshot "$f"
   test_id=$(get "$b" test_id)
   row=$(sql "SELECT $APPT_COLS FROM appointments WHERE id=$test_id" | tr '\t' ' ' || true)
@@ -219,6 +231,11 @@ cmd_after() {
   for app in "${APPS[@]}"; do
     [[ $(get "$b" "digest_$app") == "$(get "$f" "digest_$app")" ]] || ok2=FAIL
   done
+  ok4=$(check '[[ -n $(get "$b" cronjobs) && $(get "$b" cronjobs) == "$(get "$f" cronjobs)" ]]')
+  ok5=PASS
+  for dep in prometheus alertmanager loki alloy kube-state-metrics grafana; do
+    [[ $(kubectl -n monitoring get deployment "$dep" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true) -ge 1 ]] || ok5=FAIL
+  done
   count=$(get "$f" appointments_count)
   ok3=$(check '[[ -n $row && $row == "$(get "$b" test_row)" && ${count:-0} -ge $(get "$b" appointments_count) ]]')
 
@@ -228,30 +245,36 @@ cmd_after() {
     echo "| | |"
     echo "|---|---|"
     echo "| START (terraform destroy) | $(stamp "$start") |"
+    echo "| Old server destroyed | $(stamp "$(get "$r" destroyed)") |"
     echo "| Server rebuilt (apply done) | $(stamp "$(get "$r" applied)") |"
     echo "| Node Ready | $(stamp "$(get "$r" node_ready)") |"
-    echo "| END (all pods Ready) | $(stamp "$end") |"
+    echo "| Application Ready | $(stamp "$(get "$r" app_ready)") |"
+    echo "| Monitoring Ready | $(stamp "$(get "$r" monitoring_ready)") |"
+    echo "| END (smoke test passed) | $(stamp "$end") |"
     echo "| **Rebuild time** | **$((dur / 60)) min $((dur % 60)) s** |"
     echo
     echo "| Claim | Before | After | Result |"
     echo "|---|---|---|---|"
     echo "| Server replaced from code | instance $(get "$b" instance_id) | instance $(get "$f" instance_id) | $ok1 |"
     echo "| Data volume reattached | $(get "$b" volume_id) on $(get "$b" volume_attached_to) | $(get "$f" volume_id) on $(get "$f" volume_attached_to) | $ok1 |"
-    echo "| App back, same images | 7 services at $(get "$b" main_sha) | all Ready, same digests | $ok2 |"
+    echo "| App back, same images | 7 services | all Ready, same digests | $ok2 |"
+    echo "| Same CronJobs | $(get "$b" cronjobs) | $(get "$f" cronjobs) | $ok4 |"
+    echo "| Monitoring back | | all Ready | $ok5 |"
+    echo "| Works for a user | smoke test passed | smoke test passed | PASS |"
     echo "| Test appointment kept | id $test_id: $(get "$b" test_row) | ${row:-missing} | $ok3 |"
     echo "| Appointment count | $(get "$b" appointments_count) | $count | $ok3 |"
     echo
     echo "Images (ECR digest, before = after):"
     echo
     for app in "${APPS[@]}"; do
-      echo "- $app: \`$(get "$f" "digest_$app")\` ($( [[ $(get "$b" "digest_$app") == "$(get "$f" "digest_$app")" ]] && echo same || echo "DIFFERENT, was $(get "$b" "digest_$app")"))"
+      echo "- $app (commit $(get "$f" "tag_$app")): \`$(get "$f" "digest_$app")\` ($( [[ $(get "$b" "digest_$app") == "$(get "$f" "digest_$app")" ]] && echo same || echo "DIFFERENT, was $(get "$b" "digest_$app")"))"
     done
   } > "$s"
 
   step "Summary ($s)"
   cat "$s"
   pass=true
-  [[ $ok1 == PASS && $ok2 == PASS && $ok3 == PASS ]] || pass=false
+  [[ "$ok1$ok2$ok3$ok4$ok5" == PASSPASSPASSPASSPASS ]] || pass=false
   $pass || die "the drill did not pass; see $s"
   echo
   echo "Drill passed: paste $s into Redmine."
@@ -261,6 +284,6 @@ case "${1:-}" in
   before)  cmd_before ;;
   rebuild) cmd_rebuild ;;
   after)   cmd_after ;;
-  -h|--help|"") sed -n '2,26p' "$0" ;;
+  -h|--help|"") sed -n '2,31p' "$0" ;;
   *) die "unknown step '$1' (before | rebuild | after)" ;;
 esac

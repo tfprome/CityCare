@@ -2,11 +2,14 @@
 # (aws v2 + session-manager-plugin, kubectl, terraform). Only infra/terraform/prod is touched:
 # the data volume, ECR images, buckets and SSM secrets (persistent/ and prod-secrets.sh) are kept.
 #
-#   make up-prod         build the PROD server from code
+#   make rebuild-prod    replace PROD completely and prove it: record, back up, destroy, server, application,
+#                        monitoring, compare (the three drill steps below in one go). PROD is down meanwhile
+#   make up-prod         bring PROD up from code: server, application (the images it ran last), monitoring
+#   make up-prod-infra   only the server
 #   make destroy-prod    delete the PROD server (data is kept on the persistent volume)
-#   make drill-before    rebuild drill, step 1: record server, images and the test appointment
-#   make drill-rebuild   rebuild drill, step 2: START, destroy + apply, wait for the node
-#   make drill-after     rebuild drill, step 4 (after Jenkins BUILD_ALL): END, compare, summary.md
+#   make drill-before    rebuild drill, step 1: record server, images and the test appointment; back up
+#   make drill-rebuild   rebuild drill, step 2: START, destroy, up-prod, END. Run it again to continue
+#   make drill-after     rebuild drill, step 3: compare, summary.md
 #   make drill-rollback  DEV rollback drill in the Vagrant VM: broken release under synthetic traffic,
 #                        rollout undo, summary.md (ci/scripts/rollback-drill.sh; DRILL_ARGS="--check" to dry-run)
 
@@ -16,12 +19,18 @@ DRILL   := bash infra/scripts/prod-rebuild-drill.sh
 VAGRANT ?= $(shell command -v vagrant 2>/dev/null || command -v vagrant.exe 2>/dev/null || echo vagrant)
 DRILL_ARGS ?=
 
-.PHONY: up-prod destroy-prod drill-before drill-rebuild drill-after drill-rollback
+.PHONY: rebuild-prod up-prod up-prod-infra destroy-prod drill-before drill-rebuild drill-after drill-rollback
+
+rebuild-prod:
+	$(DRILL) before
+	$(DRILL) rebuild
+	$(DRILL) after
 
 up-prod:
+	bash infra/scripts/prod-up.sh
+
+up-prod-infra:
 	terraform -chdir=$(PROD_TF) apply
-	@echo "PROD server is up. Deploy the app: Jenkins job citycare with BUILD_ALL=true (same images as before),"
-	@echo "or by hand: k3s/prod/deploy.sh --tag <sha>"
 
 destroy-prod:
 	terraform -chdir=$(PROD_TF) destroy

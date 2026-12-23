@@ -153,7 +153,7 @@ Already provided by `vagrant/provision/`: Docker (the `jenkins` user is in the `
 2. PROD must exist: Terraform `prod/` applied, and the SSM secrets present (`infra/scripts/prod-secrets.sh`).
 3. Run the job with **`BUILD_ALL=true`**. All 7 services are built, pushed and deployed to PROD at one SHA. After that, normal commits release only what changed.
 
-**After a PROD rebuild** (the new k3s is empty and no code changed): run with `BUILD_ALL=true` again. A SHA that is already in ECR is not built again. `build.sh` pulls it from ECR by digest, and `push-ecr.sh` skips it, so DEV and PROD both run the exact image that ECR holds for that SHA. The same happens on a new DEV VM. That needs the `aws-citycare` credential in the Build stage; without it, `build.sh` builds everything and warns that DEV may differ from PROD. The timed drill is described in `infra/terraform/README.md`.
+**After a PROD rebuild** nothing is needed here: `make rebuild-prod` (or `make up-prod`) deploys the images PROD ran before. `BUILD_ALL=true` also works, but releases `main` to every service. A SHA that is already in ECR is not built again. `build.sh` pulls it from ECR by digest, and `push-ecr.sh` skips it, so DEV and PROD both run the exact image that ECR holds for that SHA. The same happens on a new DEV VM. That needs the `aws-citycare` credential in the Build stage; without it, `build.sh` builds everything and warns that DEV may differ from PROD. The timed drill is described in `infra/terraform/README.md`.
 
 ## Everyday use
 
