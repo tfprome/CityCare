@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Daily data extract (data path test, WBS 1.4.2; becomes the PROD CronJob in WBS 4.3.1).
+# Data path test (WBS 1.4.2). The daily extract is now the CronJob k3s/prod/72-data-extract.yaml (#661125).
+# This script refuses days from 22 Dec 2026 on: those folders of the raw bucket belong to PROD.
 #
 #   ./extract.sh [YYYY-MM-DD]          (default: today)
 #
@@ -27,6 +28,7 @@ set -euo pipefail
 
 DAY=${1:-$(date +%F)}
 [[ $DAY =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: date must be YYYY-MM-DD, got '$DAY'" >&2; exit 2; }
+[[ $DAY < 2026-12-22 ]] || { echo "ERROR: $DAY belongs to the PROD extract (k3s/prod/72-data-extract.yaml)" >&2; exit 2; }
 NS=${NS:-citycare-dev}
 BUCKET=${BUCKET:-trainee-30256-citycare-s3-data-raw}
 PARAM=${PARAM:-/trainee-30256/citycare/databricks-token}

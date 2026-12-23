@@ -242,7 +242,7 @@ The data bucket lives in a separate **persistent** stack (`infra/terraform/persi
 | **Alternatives** | Athena over S3; a pandas report on the cluster |
 | **Why** | The data guideline requires Databricks. Free Edition cannot read S3, so the platform pushes |
 | **Benefits** | **Raw data is kept forever and never edited**: S3 refuses to overwrite (`--if-none-match`), the Volume refuses too (`overwrite=false`), and versioning is on, so silver and gold can always be rebuilt · the job takes a **`date` parameter** and uses `MERGE`, so a rerun or backfill gives the same numbers · the job, schema and Volume are code, deployed with `databricks bundle deploy` · personal data is dropped before anything is displayed · the extract proves itself: it checks that S3 and the Volume hold exactly the exported bytes and writes an evidence table |
-| **Trade-offs** | Free Edition has a small daily quota, so there is one small job a day. Invoices have no `updated_at` yet, so they are selected by created or paid date (follow-up in WBS 4.3.1) |
+| **Trade-offs** | Free Edition has a small daily quota, so there is one small job a day. Raw files hold personal data, so the bucket and the workspace stay private; it is dropped before silver. Details: `Docs/data-pipeline.md` |
 
 The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointments and 1 invoice were exported, stored in S3 and the Volume, and read back by the job with the same counts. See `data/scripts/extract.sh` and `data/src/path_test.py`.
 
@@ -296,7 +296,6 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 | One PROD node, no high availability | Node failure means downtime until it restarts | Accepted by the guideline; covered by alerts, backups and drills |
 | The public IP changes at every start | The URL and TLS certificate change daily | `<ip>.sslip.io` printed by `make prod-url`; certificate re-issued at start; tools use the instance ID |
 | Terraform state is local | Only one machine can apply | Move to S3 with `use_lockfile` (WBS 2.4.1) |
-| Invoices have no `updated_at` | Changes to an invoice after it is paid are not picked up | Add the column (WBS 4.3.1) |
 | `project-plan.md` and `wbs.md` still mention Ansible | Older wording; Ansible was dropped on 4 Dec 2026 | Update those documents to match this specification |
 | Monitoring VM is off when the PC is off | Detailed alerts stop | The AWS backstop still reports "node down" and "site down" |
 
