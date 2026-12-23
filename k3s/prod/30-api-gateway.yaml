@@ -15,6 +15,10 @@ data:
   NOTIFICATION_SERVICE_URL: http://notification-service:5000
   NODE_ENV: production
   TZ: Asia/Dhaka
+  # No other website may call the API from a browser: the frontend calls /api on its own origin
+  # through nginx. Exact origins, comma-separated, would open it to those sites only; "*" is refused.
+  # (#661121, src/lib/cors.js)
+  CORS_ORIGIN: ""
 ---
 apiVersion: v1
 kind: Service

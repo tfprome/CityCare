@@ -6,6 +6,7 @@ const { createProxyMiddleware } = require('http-proxy-middleware');
 const { onShutdown, closeServer, isShuttingDown } = require('./lib/shutdown');
 const { log, requestContext, routeOf } = require('./lib/logger');
 const { httpMetrics, metricsHandler } = require('./lib/metrics');
+const { corsOptions } = require('./lib/cors');
 
 const PORT = process.env.PORT || 8000;
 const SERVICES = {
@@ -44,7 +45,7 @@ app.disable('x-powered-by');
 // req.headers, so the proxy passes it to the service. These metrics are the source of the SLO.
 app.use(requestContext);
 app.use(httpMetrics({ route: gatewayRoute }));
-app.use(cors({ origin: (process.env.CORS_ORIGIN || '*').split(','), credentials: true }));
+app.use(cors(corsOptions(process.env.CORS_ORIGIN)));
 
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/auth/login', rateLimit({ windowMs: 15 * 60_000, limit: 20, message: { error: 'Too many login attempts, try again later' } }));
