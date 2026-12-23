@@ -76,6 +76,7 @@ rollback() {
     kubectl -n "$NS" rollout status "deployment/$svc" --timeout=300s || failed+=("$svc")
   done < "$PREVIOUS"
   ((${#failed[@]} == 0)) || { echo "still not ready after rollback: ${failed[*]}" >&2; return 1; }
+  prod_save_images
   echo "rolled back"
 }
 

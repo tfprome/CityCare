@@ -22,7 +22,7 @@ Do these once, in order (details in `infra/terraform/README.md`):
 
 You need `aws` v2 with the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) and `kubectl`. `terraform` is optional (see [Where the instance and ARNs come from](#where-the-instance-and-arns-come-from)).
 
-**Normal releases go through Jenkins** (`ci/Jenkinsfile`, see `ci/README.md`), which calls this same `deploy.sh`. Run it by hand for the first deploy, after a rebuild, or to roll back to a chosen commit. For the timed rebuild drill, see `infra/terraform/README.md` ("Rebuild drill, timed"): after a rebuild, Jenkins with `BUILD_ALL=true` redeploys the same images.
+**Normal releases go through Jenkins** (`ci/Jenkinsfile`, see `ci/README.md`), which calls this same `deploy.sh`. Run it by hand for the first deploy, or to roll back to a chosen commit. For the timed rebuild drill, see `infra/terraform/README.md` ("Rebuild drill, timed"): `make rebuild-prod` brings back the server and the application with the same images, through `--images`.
 
 ## Quick start
 
@@ -36,6 +36,7 @@ You need `aws` v2 with the [Session Manager plugin](https://docs.aws.amazon.com/
 |---|---|
 | `./deploy.sh --tag <sha>` | Deploys every service at that commit SHA, by digest. |
 | `./deploy.sh --tag <sha> --only <a,b>` | Changes only those services' images (comma list, e.g. `auth-service,frontend`). The others keep theirs (must-have 4: one service on its own). |
+| `./deploy.sh --images <file>` | Deploys every service at the digest listed in the file. Used by a rebuild (`infra/scripts/prod-up.sh`). Every deploy saves the current list to `s3://<backup bucket>/ci/runs/current/images.txt`. |
 | `./deploy.sh` | Re-applies the manifests and secrets, and keeps the images that are running. A re-run never undoes a release. |
 | `./destroy.sh` | Deletes the namespace. **The data is kept** (see [Data](#data)). |
 

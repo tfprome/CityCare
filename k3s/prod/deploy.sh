@@ -3,6 +3,8 @@
 #
 #   ./deploy.sh --tag <sha>                 deploy every service at that commit SHA (ECR tag)
 #   ./deploy.sh --tag <sha> --only <a,b>    change only those services' images; the others keep theirs
+#   ./deploy.sh --images <file>             deploy every service at the digest in <file>: a rebuild, where the
+#                                           services come from different commits (infra/scripts/prod-up.sh)
 #   ./deploy.sh                             re-apply everything and keep the images that are running
 #   ./deploy.sh --refresh-kubeconfig        accepted for old notes; the kubeconfig is now downloaded on every run
 #
@@ -29,6 +31,7 @@
 #   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN, BACKUP_ROLE_ARN, EXPORT_ROLE_ARN.
 set -euo pipefail
 shopt -s lastpipe # `printf ... | put_secret` runs put_secret in this shell, so CHANGED_SECRETS is kept
+CALLER_DIR=$PWD
 cd "$(dirname "$0")"
 # shellcheck source=lib/access.sh
 source lib/access.sh
@@ -39,12 +42,14 @@ APPS=(auth-service patient-service appointment-service billing-service notificat
 STATEFULSETS=(mongo mysql rabbitmq)
 TAG=""
 ONLY=""
+IMAGES_FILE=""
 
-usage() { sed -n '2,25p' "$0"; }
+usage() { sed -n '2,27p' "$0"; }
 while (($#)); do
   case "$1" in
     --tag) TAG=${2:-}; shift 2 ;;
     --only) ONLY=${2:-}; shift 2 ;;
+    --images) IMAGES_FILE=${2:-}; [[ -n $IMAGES_FILE ]] || { echo "--images needs a file" >&2; exit 2; }; shift 2 ;;
     --refresh-kubeconfig) shift ;;  # no-op: prod_kubeconfig always downloads it
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -64,6 +69,20 @@ if [[ -n $ONLY ]]; then
     [[ " ${APPS[*]} " == *" $app "* ]] || die "--only: '$app' is not one of: ${APPS[*]}"
     SELECTED[$app]=1
   done
+fi
+
+declare -A WANTED=()
+if [[ -n $IMAGES_FILE ]]; then
+  [[ -z $TAG && -z $ONLY ]] || die "--images cannot be combined with --tag or --only"
+  [[ $IMAGES_FILE == /* ]] || IMAGES_FILE="$CALLER_DIR/$IMAGES_FILE"
+  [[ -r $IMAGES_FILE ]] || die "--images: cannot read $IMAGES_FILE"
+  while read -r app digest _; do
+    [[ -n $app && $app != commit && $app != "#"* ]] || continue
+    [[ " ${APPS[*]} " == *" $app "* ]] || die "--images: '$app' is not one of: ${APPS[*]}"
+    [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "--images: $app has no valid digest"
+    WANTED[$app]=$digest
+  done < "$IMAGES_FILE"
+  for app in "${APPS[@]}"; do [[ -n ${WANTED[$app]:-} ]] || die "--images: $app is missing in $IMAGES_FILE"; done
 fi
 
 # ---------------------------------------------------------------- 1. preflight
@@ -87,7 +106,13 @@ current_image() {
 }
 for app in "${APPS[@]}"; do
   repo="${PREFIX}-ecr-${app}"
-  if [[ -n $TAG && ( -z $ONLY || -n ${SELECTED[$app]:-} ) ]]; then
+  if [[ -n $IMAGES_FILE ]]; then
+    digest=${WANTED[$app]}
+    aws ecr describe-images --repository-name "$repo" --image-ids "imageDigest=$digest" >/dev/null 2>&1 \
+      || die "$repo has no image $digest"
+    IMAGE[$app]="${REGISTRY}/${repo}@${digest}"
+    echo "listed  $app  $digest"
+  elif [[ -n $TAG && ( -z $ONLY || -n ${SELECTED[$app]:-} ) ]]; then
     digest=$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$TAG" \
       --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) \
       || die "$repo has no image tagged $TAG (push it first: Jenkins, or docker push)"
@@ -358,6 +383,13 @@ if ((${#failed[@]})); then
   echo "Undo:    KUBECONFIG=$PROD_KUBECONFIG kubectl -n $NS rollout undo deployment/${failed[0]}"
   exit 1
 fi
+# Remember which commit's manifests run here, and which images, for a rebuild. On the node the files are the
+# release's commit (git archive); on a PC they are HEAD, if nothing under k3s/prod was edited.
+commit=""
+if [[ ${CITYCARE_ON_NODE:-} == 1 ]]; then commit=$TAG
+elif git diff --quiet HEAD -- . 2>/dev/null; then commit=$(git rev-parse --short=12 HEAD); fi
+kubectl annotate namespace "$NS" --overwrite "citycare/deployed-commit=${commit:-unknown}" >/dev/null || true
+prod_save_images
 ip=$(prod_public_ip)
 cat <<EOF
 
