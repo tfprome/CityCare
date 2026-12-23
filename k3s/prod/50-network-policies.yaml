@@ -167,6 +167,7 @@ spec:
         - podSelector: { matchLabels: { app.kubernetes.io/name: billing-service } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: mysqld-exporter } }
         - podSelector: { matchLabels: { app.kubernetes.io/name: db-backup } }   # 70-db-backup.yaml
+        - podSelector: { matchLabels: { app.kubernetes.io/name: data-extract } }   # 72-data-extract.yaml
       ports:
         - { protocol: TCP, port: 3306 }
 ---

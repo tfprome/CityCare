@@ -18,6 +18,7 @@
 #   2. `terraform output` in infra/terraform/prod (the engineer's PC);
 #   3. the naming rule trainee-<id>-citycare-<type>-<role> (the Jenkins VM has no Terraform).
 #      The AWS guardrails enforce that rule, so it always names the real resources.
+#      EXPORT_ROLE_ARN (data-extract) always comes from the environment or this rule.
 #
 # Env overrides: TRAINEE_ID (30256), AWS_REGION (us-east-1), PROD_K8S_PORT (16443),
 #   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod),
@@ -58,6 +59,7 @@ prod_resolve() {
     ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) \
       || _prod_die "the node role gives no AWS credentials (aws sts get-caller-identity failed)"
     REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+    EXPORT_ROLE_ARN=${EXPORT_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-export}
     INSTANCE_ID=${INSTANCE_ID:-$(_prod_imds instance-id)} || _prod_die "could not read the instance ID from IMDS"
     ALERT_ROLE_ARN=${ALERT_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-alert}
     BACKUP_ROLE_ARN=${BACKUP_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-backup}
@@ -71,6 +73,7 @@ prod_resolve() {
   ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) \
     || _prod_die "no AWS credentials (aws configure, or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)"
   REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+  EXPORT_ROLE_ARN=${EXPORT_ROLE_ARN:-arn:aws:iam::${ACCOUNT_ID}:role/${PREFIX}-role-export}
 
   local source=env
   if [[ -z ${INSTANCE_ID:-} || -z ${ALERT_ROLE_ARN:-} || -z ${SNS_TOPIC_ARN:-} || -z ${BACKUP_ROLE_ARN:-} ]]; then

@@ -21,6 +21,7 @@ The other users. None of them is used by a service.
 | MySQL `root`, MongoDB `root` | `deploy.sh` (it creates the users), the restore Job, the drills (counts) | everything; the password is in SSM and in the database pod's environment only |
 | MySQL `exporter`, MongoDB `exporter` | the Prometheus exporters | MySQL: PROCESS, REPLICATION CLIENT, SELECT on `performance_schema`, at most 3 connections; MongoDB: `clusterMonitor` and `read` on `local` |
 | MySQL `backup`, MongoDB `backup` | the backup CronJob (#661115) | MySQL: SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, EVENT on the two app schemas, SHOW_ROUTINE, at most 2 connections; MongoDB: the built-in `backup` role |
+| MySQL `extract` | the data-extract CronJob (#661125) | SELECT on the exported columns of `appointments`, `doctors` and `invoices`, at most 2 connections. Not on diagnosis, prescription, notes, payments or any other table |
 | RabbitMQ `hcm` | people, for operations (management UI through `kubectl port-forward`) | administrator. No service uses it any more |
 
 ### Why these rights

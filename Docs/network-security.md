@@ -15,7 +15,7 @@ Every pod in `citycare-prod` refuses incoming traffic (`default-deny-ingress`). 
 | appointment-service (4003) | api-gateway, billing-service, notification-service |
 | billing-service (4004), notification-service (5000) | api-gateway |
 | mongo (27017) | auth-, patient-, notification-service, mongodb-exporter, db-backup |
-| mysql (3306) | appointment-, billing-service, mysqld-exporter, db-backup |
+| mysql (3306) | appointment-, billing-service, mysqld-exporter, db-backup, data-extract |
 | rabbitmq (5672) | the five services |
 | mailhog (1025) | notification-service |
 | /metrics ports | Prometheus (namespace monitoring) |
@@ -26,7 +26,7 @@ So the gateway reaches only the services, and each service reaches only its own 
 
 | Pods | Settings |
 |---|---|
-| frontend, api-gateway, the five services, mailhog, the exporters, the backup/restore/health-alert Jobs | non-root user, `allowPrivilegeEscalation: false`, all capabilities dropped, read-only root filesystem (`emptyDir` for `/tmp`), seccomp `RuntimeDefault` |
+| frontend, api-gateway, the five services, mailhog, the exporters, the backup/restore/health-alert/data-extract Jobs | non-root user, `allowPrivilegeEscalation: false`, all capabilities dropped, read-only root filesystem (`emptyDir` for `/tmp`), seccomp `RuntimeDefault` |
 | mongo, mysql, rabbitmq (**changed in #661120**) | The same. They now run as their image's own user **999** instead of starting as root and switching (`gosu`). The data directories on the node already belong to 999 (`user_data`). The root filesystem is read-only; MySQL gets `emptyDir`s for `/var/run/mysqld` and `/tmp`, MongoDB and RabbitMQ one for `/tmp` (the only places they write outside the volume) |
 
 On the first deploy of this change, `deploy.sh` checks whether the old database containers, which still run as root, have files under their data directory not owned by 999. If so, it gives those files to 999 before the new pods start. On volumes from the old entrypoints that number is normally 0.
@@ -36,6 +36,7 @@ On the first deploy of this change, `deploy.sh` checks whether the old database 
 - **No token mounted:** `automountServiceAccountToken: false` on every pod, so a compromised container holds no Kubernetes credential.
 - **The only exception is the health-alert Job.** It has its own ServiceAccount, and its Role allows `get` and `patch` on its own ConfigMap `health-alert-state` and nothing else.
 - **db-backup** has its own ServiceAccount with no rights and no token. It reaches S3 through the node role (`role-backup`), not through Kubernetes.
+- **data-extract** has its own ServiceAccount with no rights and no token. It reaches S3 and the Databricks token through the node role (`role-export`).
 - **`default`** has no rights beyond the API discovery every identity has.
 
 ## 4. The blocked-traffic test

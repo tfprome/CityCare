@@ -31,6 +31,7 @@ const SCHEMA = [
     due_date DATE NOT NULL,
     paid_at DATETIME NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_patient (patient_user_id),
     INDEX idx_status (status)
   ) ENGINE=InnoDB`,

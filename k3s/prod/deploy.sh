@@ -26,7 +26,7 @@
 # Needs: aws (v2) + session-manager-plugin, kubectl, curl; terraform is optional.
 # Env overrides: TRAINEE_ID (30256), AWS_REGION (us-east-1), PROD_K8S_PORT (16443),
 #   PROD_KUBECONFIG (~/.kube/citycare-prod.yaml), TF_DIR (infra/terraform/prod),
-#   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN, BACKUP_ROLE_ARN.
+#   INSTANCE_ID, ALERT_ROLE_ARN, SNS_TOPIC_ARN, BACKUP_ROLE_ARN, EXPORT_ROLE_ARN.
 set -euo pipefail
 shopt -s lastpipe # `printf ... | put_secret` runs put_secret in this shell, so CHANGED_SECRETS is kept
 cd "$(dirname "$0")"
@@ -105,7 +105,8 @@ done
 # Applies manifests, filling in the images and the role and topic ARNs.
 apply() {
   local expr=(-e "s#value: \"ALERT_ROLE_ARN\"#value: \"${ALERT_ROLE_ARN}\"#" -e "s#value: \"SNS_TOPIC_ARN\"#value: \"${SNS_TOPIC_ARN}\"#"
-              -e "s#value: \"BACKUP_ROLE_ARN\"#value: \"${BACKUP_ROLE_ARN}\"#")
+              -e "s#value: \"BACKUP_ROLE_ARN\"#value: \"${BACKUP_ROLE_ARN}\"#"
+              -e "s#value: \"EXPORT_ROLE_ARN\"#value: \"${EXPORT_ROLE_ARN}\"#")
   for app in "${APPS[@]}"; do expr+=(-e "s#image: citycare-prod/${app}\$#image: ${IMAGE[$app]}#"); done
   for f in "$@"; do sed "${expr[@]}" "$f" | kubectl apply -f -; done
 }
@@ -128,7 +129,7 @@ names=(mongo-root-password auth-db-password patient-db-password notification-db-
        mysql-root-password appointment-db-password billing-db-password rabbitmq-password
        jwt-secret internal-api-key mysql-exporter-password mongo-exporter-password backup-db-password
        rabbitmq-auth-password rabbitmq-patient-password rabbitmq-appointment-password
-       rabbitmq-billing-password rabbitmq-notification-password)
+       rabbitmq-billing-password rabbitmq-notification-password extract-db-password)
 declare -A S
 # GetParameters takes at most 10 names per call, so fetch in batches. A failed call stops here with the
 # AWS error, instead of every parameter looking "missing" below.
@@ -169,10 +170,12 @@ printf '%s\n' "JWT_SECRET=${S[jwt-secret]}" "INTERNAL_API_KEY=${S[internal-api-k
 printf '%s\n' "MYSQL_EXPORTER_PASSWORD=${S[mysql-exporter-password]}" "MONGO_EXPORTER_PASSWORD=${S[mongo-exporter-password]}" \
   | put_secret db-exporters
 printf '%s\n' "BACKUP_DB_PASSWORD=${S[backup-db-password]}" | put_secret db-backup
+printf '%s\n' "EXTRACT_DB_PASSWORD=${S[extract-db-password]}" | put_secret data-extract
 
 # Kept until the exporters', the backup's and the services' users are set (step 6), then dropped too.
 declare -A EXPORTER=([mysql]=${S[mysql-exporter-password]} [mongo]=${S[mongo-exporter-password]})
 BACKUP_DB_PASSWORD=${S[backup-db-password]}
+EXTRACT_DB_PASSWORD=${S[extract-db-password]}
 
 # ---------------------------------------------------------------- 6. infrastructure
 step "Databases, broker and mail sink"
@@ -306,6 +309,43 @@ failed=()
 for app in "${APPS[@]}"; do
   kubectl -n "$NS" rollout status "deployment/$app" --timeout=300s || failed+=("$app")
 done
+
+# The daily extract (72-data-extract.yaml, #661125). After the services, because they create the tables and
+# MySQL only accepts column rights on tables that exist.
+#   - invoices.updated_at: on tables made before #661125 it is added once. Old rows get the time of their
+#     last known change, not today's. billing-service may not ALTER, so it is done here, as root.
+#   - user "extract": SELECT on exactly the exported columns. Not on diagnosis, prescription or notes.
+if ((${#failed[@]} == 0)); then
+  step "Extract user and daily data extract"
+  mysql_root() {
+    kubectl -n "$NS" exec -i mysql-0 -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -h127.0.0.1 --protocol=TCP -N'
+  }
+  has_column=$(echo "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'hcm_billing'
+    AND table_name = 'invoices' AND column_name = 'updated_at';" | mysql_root) || die "could not read the invoices table"
+  if [[ $has_column == 0 ]]; then
+    mysql_root <<'SQL' || die "could not add invoices.updated_at"
+ALTER TABLE hcm_billing.invoices
+  ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+UPDATE hcm_billing.invoices SET updated_at = COALESCE(paid_at, created_at);
+SQL
+    echo "mysql   invoices.updated_at added"
+  fi
+  mysql_root <<SQL || die "could not create the MySQL extract user"
+CREATE USER IF NOT EXISTS 'extract'@'%' IDENTIFIED BY '${EXTRACT_DB_PASSWORD}' WITH MAX_USER_CONNECTIONS 2;
+ALTER USER 'extract'@'%' IDENTIFIED BY '${EXTRACT_DB_PASSWORD}' WITH MAX_USER_CONNECTIONS 2;
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'extract'@'%';
+GRANT SELECT (id, doctor_id, patient_user_id, patient_name, patient_email, patient_mrn, appointment_date,
+  start_time, end_time, reason, status, cancel_reason, cancelled_by, created_at, updated_at)
+  ON hcm_appointments.appointments TO 'extract'@'%';
+GRANT SELECT (id, name, specialty) ON hcm_appointments.doctors TO 'extract'@'%';
+GRANT SELECT (id, invoice_number, appointment_id, patient_user_id, patient_name, patient_email, doctor_name,
+  specialty, service_date, subtotal, tax, total, status, due_date, paid_at, created_at, updated_at)
+  ON hcm_billing.invoices TO 'extract'@'%';
+SQL
+  echo "mysql   extract user ok"
+  apply 72-data-extract.yaml
+fi
+unset EXTRACT_DB_PASSWORD
 
 # ---------------------------------------------------------------- 8. summary
 step "Status"

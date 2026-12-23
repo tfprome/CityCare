@@ -1,0 +1,318 @@
+# data-extract: the daily export for the business report (#661125, BR-08, Docs/data-pipeline.md).
+#
+# When: 09:30 Asia/Dhaka, Monday to Friday, half an hour after the server starts. It exports full past days
+# only: every day from START_DATE to yesterday that has no raw files yet. So Monday covers Friday to
+# Sunday, and a missed run catches up by itself the next working morning.
+#
+# What, per day D (raw bucket, and the same files in the Databricks volume):
+#   appointments/date=D/appointments_D.jsonl   rows created or changed on D
+#   invoices/date=D/invoices_D.jsonl           rows created or changed on D
+#   _manifest/date=D/manifest_D.json           row counts and sums counted by MySQL, file names, checksums.
+#                                              Written last: a day with a manifest is complete.
+# START_DATE itself is the baseline: it also holds every row from before it, so balances are right from
+# the first report. Older raw files (the 7 Dec path test, from a laptop's MySQL) are never read.
+# Raw files are write-once: S3 refuses an overwrite, and role-export may not delete.
+#
+# How: 1. plan    lists the days without a manifest in S3
+#      2. export  one consistent snapshot, as the MySQL user "extract", which may SELECT the exported columns
+#                 and nothing else (no diagnosis, prescription or notes)
+#      3. send    S3, then the volume, then the Databricks job for that day, and waits for its result.
+#                 A day whose report did not finish (no _done marker in the volume) is tried again next time.
+# The pod fails if any day fails: alert DataExtractFailed. The log names the day, the step and the reason,
+# never a row: the raw files hold patient names and emails.
+#
+# AWS access: the node role (IMDSv2) only to assume role-export: write and read raw, read databricks-token.
+#
+# Run one now:   kubectl -n citycare-prod create job --from=cronjob/data-extract data-extract-manual-$(date +%s)
+# Its log:       kubectl -n citycare-prod logs job/<name> --all-containers
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: data-extract
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: data-extract, app.kubernetes.io/part-of: citycare, environment: prod }
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: data-extract-script
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: data-extract, app.kubernetes.io/part-of: citycare, environment: prod }
+data:
+  aws-role.sh: |
+    # role-export, assumed with the node role from IMDS. Config is written to the emptyDir HOME.
+    mkdir -p "$HOME/.aws"
+    printf '[default]\nrole_arn = %s\ncredential_source = Ec2InstanceMetadata\nregion = %s\n' \
+      "$EXPORT_ROLE_ARN" "$AWS_REGION" > "$HOME/.aws/config"
+  plan.sh: |
+    #!/bin/bash
+    # /work/all-days: START_DATE to yesterday. /work/export-days: those without a manifest in S3.
+    set -euo pipefail
+    [ -n "${NO_ASSUME_ROLE:-}" ] || . /scripts/aws-role.sh
+    today=$(date +%F)
+    : > /work/all-days
+    d=$START_DATE
+    while [[ $d < $today ]]; do echo "$d" >> /work/all-days; d=$(date -d "$d + 1 day" +%F); done
+    aws s3api list-objects-v2 --bucket "$RAW_BUCKET" --prefix _manifest/ --query 'Contents[].Key' --output text \
+      | tr '\t' '\n' | sed -nE 's#^_manifest/date=([0-9-]{10})/.*#\1#p' | sort -u > /work/in-s3
+    grep -vxFf /work/in-s3 /work/all-days > /work/export-days || true
+    echo "$(date -Is) days to export: $(tr '\n' ' ' < /work/export-days)"
+  export.sh: |
+    #!/bin/bash
+    # All days in one read-only snapshot. Each output line is <day> TAB <kind> TAB <json>; MySQL escapes
+    # tabs and newlines inside JSON, so a line is always one row. The password is never on the command line.
+    set -euo pipefail
+    [ -s /work/export-days ] || { echo "nothing to export"; exit 0; }
+    {
+      echo "SET time_zone = '+06:00';"
+      echo "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;"
+      echo "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;"
+      while read -r d; do
+        [[ $d =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ERROR: bad day '$d'" >&2; exit 1; }
+        end="'$d' + INTERVAL 1 DAY"
+        baseline=false
+        # Created that day, or changed that day. The baseline takes everything created up to that day.
+        where="(created_at >= '$d' AND created_at < $end) OR (updated_at >= '$d' AND updated_at < $end)"
+        if [ "$d" = "$START_DATE" ]; then baseline=true; where="created_at < $end"; fi
+        cat <<SQL
+    SELECT '$d', 'appointments', JSON_OBJECT(
+      'id', a.id, 'doctor_id', a.doctor_id, 'doctor_name', d.name, 'specialty', d.specialty,
+      'patient_user_id', a.patient_user_id, 'patient_name', a.patient_name,
+      'patient_email', a.patient_email, 'patient_mrn', a.patient_mrn,
+      'appointment_date', a.appointment_date, 'start_time', a.start_time, 'end_time', a.end_time,
+      'reason', a.reason, 'status', a.status, 'cancel_reason', a.cancel_reason, 'cancelled_by', a.cancelled_by,
+      'created_at', a.created_at, 'updated_at', a.updated_at)
+    FROM (SELECT id, doctor_id, patient_user_id, patient_name, patient_email, patient_mrn, appointment_date,
+                 start_time, end_time, reason, status, cancel_reason, cancelled_by, created_at, updated_at
+          FROM hcm_appointments.appointments WHERE $where) a
+    LEFT JOIN hcm_appointments.doctors d ON d.id = a.doctor_id ORDER BY a.id;
+    SELECT '$d', 'invoices', JSON_OBJECT(
+      'id', id, 'invoice_number', invoice_number, 'appointment_id', appointment_id,
+      'patient_user_id', patient_user_id, 'patient_name', patient_name, 'patient_email', patient_email,
+      'doctor_name', doctor_name, 'specialty', specialty, 'service_date', service_date,
+      'subtotal', subtotal, 'tax', tax, 'total', total, 'status', status,
+      'due_date', due_date, 'paid_at', paid_at, 'created_at', created_at, 'updated_at', updated_at)
+    FROM hcm_billing.invoices WHERE $where ORDER BY id;
+    SELECT '$d', 'manifest', JSON_OBJECT(
+      'date', '$d', 'baseline', CAST('$baseline' AS JSON), 'extracted_at', NOW(),
+      'note', IF(WEEKDAY('$d') >= 5, 'weekend: PROD is stopped', NULL),
+      'appointments', (SELECT JSON_OBJECT('rows', COUNT(*),
+          'booked', COALESCE(SUM(created_at >= '$d' AND created_at < $end), 0))
+        FROM hcm_appointments.appointments WHERE $where),
+      'invoices', (SELECT JSON_OBJECT('rows', COUNT(*), 'total', COALESCE(SUM(total), 0),
+          'paid_total', COALESCE(SUM(IF(status = 'paid' AND paid_at >= '$d' AND paid_at < $end, total, 0)), 0))
+        FROM hcm_billing.invoices WHERE $where));
+    SQL
+      done < /work/export-days
+      echo "COMMIT;"
+    } > /tmp/export.sql
+    MYSQL_PWD="$EXTRACT_DB_PASSWORD" mysql -h "${MYSQL_HOST:-mysql}" -P 3306 -u extract -N -B -r \
+      --default-character-set=utf8mb4 < /tmp/export.sql > /work/rows.tsv
+    while read -r d; do
+      mkdir -p "/work/$d"
+      for kind in appointments invoices manifest; do
+        awk -F '\t' -v d="$d" -v k="$kind" '$1 == d && $2 == k { print $3 }' /work/rows.tsv > "/work/$d/$kind"
+      done
+      # The manifest is the last statement of the day: without it the day is incomplete.
+      [ "$(wc -l < "/work/$d/manifest")" = 1 ] || { echo "ERROR: $d: the export is incomplete" >&2; exit 1; }
+      echo "$(date -Is) $d: $(wc -l < "/work/$d/appointments") appointments, $(wc -l < "/work/$d/invoices") invoices"
+    done < /work/export-days
+    rm -f /work/rows.tsv
+  send.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    [ -n "${NO_ASSUME_ROLE:-}" ] || . /scripts/aws-role.sh
+    say() { echo "$(date -Is) $*"; }
+
+    # The token goes to curl in a header file, never on a command line or in the log.
+    umask 077
+    printf 'Authorization: Bearer %s\n' \
+      "$(aws ssm get-parameter --name "$TOKEN_PARAM" --with-decryption --query Parameter.Value --output text)" > /tmp/auth
+    dbx() { curl -sS --fail-with-body --retry 3 --max-time 120 -H @/tmp/auth "$@"; }
+    files="$DBX_HOST/api/2.0/fs/files$VOLUME"
+    http_code() { curl -sS -o /dev/null -w '%{http_code}' --retry 3 --max-time 60 -I -H @/tmp/auth "$1"; }
+
+    # ------------------------------------------------ 1. S3 raw: write-once, the manifest last
+    # put <key base> <extension> <file>: prints the key. If a run died before its manifest, the key is
+    # taken: that file stays as it is and this one gets a new name, which the manifest records.
+    put() {
+      local key="$1.$2" err
+      if ! err=$(aws s3api put-object --bucket "$RAW_BUCKET" --key "$key" --body "$3" --if-none-match '*' 2>&1 >/dev/null); then
+        [[ $err == *PreconditionFailed* ]] || { echo "ERROR: S3 upload of $key: $err" >&2; return 1; }
+        key="$1_$(date +%s).$2"
+        aws s3api put-object --bucket "$RAW_BUCKET" --key "$key" --body "$3" --if-none-match '*' >/dev/null || return 1
+      fi
+      echo "$key"
+    }
+    while read -r d; do
+      cd "/work/$d"
+      a=$(put "appointments/date=$d/appointments_$d" jsonl appointments)
+      i=$(put "invoices/date=$d/invoices_$d" jsonl invoices)
+      jq -c --arg a "$a" --arg i "$i" --arg as "$(sha256sum < appointments | cut -c1-64)" \
+        --arg is "$(sha256sum < invoices | cut -c1-64)" \
+        '.appointments += {file: $a, sha256: $as} | .invoices += {file: $i, sha256: $is}' manifest > manifest.json
+      aws s3api put-object --bucket "$RAW_BUCKET" --key "_manifest/date=$d/manifest_$d.json" \
+        --body manifest.json --if-none-match '*' >/dev/null
+      say "$d: raw files in s3://$RAW_BUCKET ($a, $i)"
+    done < /work/export-days
+
+    # ------------------------------------------------ 2. volume and 3. report, for each day not done
+    # push <day>: the same bytes as in S3, checked by size; the manifest last. Skipped when already there.
+    push() {
+      local d=$1 m="_manifest/date=$1/manifest_$1.json" dir=/tmp/push key size
+      [ "$(http_code "$files/$m")" != 200 ] || return 0
+      mkdir -p "$dir"
+      aws s3 cp --only-show-errors "s3://$RAW_BUCKET/$m" "$dir/manifest" || return 1
+      for key in $(jq -r '.appointments.file, .invoices.file' "$dir/manifest") "$m"; do
+        aws s3 cp --only-show-errors "s3://$RAW_BUCKET/$key" "$dir/file" || return 1
+        dbx -X PUT "$files/$key?overwrite=true" -H 'Content-Type: application/octet-stream' \
+          --data-binary @"$dir/file" >/dev/null || return 1
+        size=$(curl -sS -I --max-time 60 -H @/tmp/auth "$files/$key" | tr -d '\r' \
+          | awk -F ': ' 'tolower($1) == "content-length" { print $2 }')
+        [ "$size" = "$(stat -c %s "$dir/file")" ] || { echo "ERROR: $key: size in the volume is '$size'" >&2; return 1; }
+      done
+      say "$d: files in $VOLUME"
+    }
+    # report <day>: starts the Databricks job and waits. On failure prints the step and the reason.
+    report() {
+      local d=$1 run body state result t
+      # The schema is part of the volume path: /Volumes/<catalog>/<schema>/<volume>.
+      body=$(jq -nc --argjson id "$job_id" --arg d "$d" --arg k "$HOSTNAME-$d" --arg s "$(cut -d/ -f4 <<<"$VOLUME")" \
+        '{job_id: $id, job_parameters: {date: $d, schema: $s}, idempotency_token: $k}')
+      run=$(dbx -X POST "$DBX_HOST/api/2.2/jobs/run-now" -d "$body" | jq -r .run_id) || return 1
+      say "$d: Databricks run $run started"
+      while :; do
+        sleep "${POLL_SECONDS:-15}"
+        body=$(dbx "$DBX_HOST/api/2.2/jobs/runs/get?run_id=$run") || return 1
+        state=$(jq -r .state.life_cycle_state <<<"$body")
+        case $state in TERMINATED | SKIPPED | INTERNAL_ERROR) break ;; esac
+      done
+      result=$(jq -r '.state.result_state // .state.life_cycle_state' <<<"$body")
+      [ "$result" != SUCCESS ] || { say "$d: report ready"; return 0; }
+      echo "ERROR: $d: the report failed ($result): $(jq -r .run_page_url <<<"$body")" >&2
+      for t in $(jq -r '.tasks[]? | select(.state.result_state == "FAILED") | "\(.task_key):\(.run_id)"' <<<"$body"); do
+        echo "ERROR: $d: step ${t%%:*}: $(dbx "$DBX_HOST/api/2.2/jobs/runs/get-output?run_id=${t##*:}" \
+          | jq -r '.error // "no message"' | head -c 1500)" >&2
+      done
+      return 1
+    }
+
+    job_id=$(dbx -G "$DBX_HOST/api/2.2/jobs/list" --data-urlencode "name=$DBX_JOB" | jq -r '.jobs[0].job_id // empty')
+    [ -n "$job_id" ] || { echo "ERROR: Databricks has no job named $DBX_JOB (databricks bundle deploy)" >&2; exit 1; }
+    code=$(curl -sS -o /tmp/done.json -w '%{http_code}' --retry 3 --max-time 60 -H @/tmp/auth \
+      "$DBX_HOST/api/2.0/fs/directories$VOLUME/_done?page_size=1000")
+    case $code in
+      200) jq -r '.contents[]?.name' /tmp/done.json | sort -u > /work/done ;;
+      404) : > /work/done ;;
+      *) echo "ERROR: could not list $VOLUME/_done (HTTP $code)" >&2; exit 1 ;;
+    esac
+
+    failed=()
+    while read -r d; do
+      push "$d" || { echo "ERROR: $d: step push to the volume failed" >&2; failed+=("$d"); continue; }
+      # An empty weekend has no report: PROD was stopped, and the manifest says so.
+      if dbx "$files/_manifest/date=$d/manifest_$d.json" \
+          | jq -e '.note != null and .appointments.rows == 0 and .invoices.rows == 0' >/dev/null; then
+        dbx -X PUT "$files/_done/$d?overwrite=true" --data-binary "no report: weekend, no records" >/dev/null \
+          || { failed+=("$d"); continue; }
+        say "$d: weekend, no records, no report"
+        continue
+      fi
+      report "$d" || failed+=("$d")
+    done < <(grep -vxFf /work/done /work/all-days || true)
+
+    rm -f /tmp/auth
+    if ((${#failed[@]})); then
+      echo "ERROR: not finished: ${failed[*]}. What to do: Docs/data-pipeline.md, Runbook" >&2
+      exit 1
+    fi
+    say "all days up to $(tail -n 1 /work/all-days) are reported"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: data-extract
+  namespace: citycare-prod
+  labels: { app.kubernetes.io/name: data-extract, app.kubernetes.io/part-of: citycare, environment: prod }
+spec:
+  schedule: "30 9 * * 1-5"
+  timeZone: Asia/Dhaka
+  concurrencyPolicy: Forbid
+  # A late start of the server is fine: the run may still begin until 13:30.
+  startingDeadlineSeconds: 14400
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      # No retry: a failed data check would only fail and email again. The next run picks the day up.
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: data-extract, app.kubernetes.io/part-of: citycare, environment: prod }
+        spec:
+          serviceAccountName: data-extract
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            - name: plan
+              image: amazon/aws-cli:2.43.5
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/plan.sh"]
+              env: &env
+                - { name: START_DATE, value: "2026-12-22" }
+                - { name: RAW_BUCKET, value: trainee-30256-citycare-s3-data-raw }
+                - { name: EXPORT_ROLE_ARN, value: "EXPORT_ROLE_ARN" }
+                - { name: AWS_REGION, value: us-east-1 }
+                - { name: TOKEN_PARAM, value: /trainee-30256/citycare/databricks-token }
+                - { name: DBX_HOST, value: "https://dbc-1435ddca-f980.cloud.databricks.com" }
+                - { name: DBX_JOB, value: citycare-daily-report }
+                - { name: VOLUME, value: /Volumes/workspace/citycare/raw }
+                - { name: HOME, value: /tmp }
+                - { name: TZ, value: Asia/Dhaka }
+              securityContext: &hardened
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+              volumeMounts: &mounts
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: work, mountPath: /work }
+                - { name: tmp, mountPath: /tmp }
+              resources: &small
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 192Mi }
+            - name: export
+              image: mysql:8.4
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/export.sh"]
+              env:
+                - { name: START_DATE, value: "2026-12-22" }   # the same as in "plan"
+                - name: EXTRACT_DB_PASSWORD
+                  valueFrom: { secretKeyRef: { name: data-extract, key: EXTRACT_DB_PASSWORD } }
+                - { name: HOME, value: /tmp }
+                - { name: TZ, value: Asia/Dhaka }
+              securityContext: *hardened
+              volumeMounts: *mounts
+              resources: *small
+          containers:
+            - name: send
+              image: amazon/aws-cli:2.43.5
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "/scripts/send.sh"]
+              env: *env
+              securityContext: *hardened
+              volumeMounts: *mounts
+              resources: *small
+          volumes:
+            - name: script
+              configMap: { name: data-extract-script }
+            - name: work
+              emptyDir: { sizeLimit: 256Mi }
+            - name: tmp
+              emptyDir: { sizeLimit: 64Mi }
