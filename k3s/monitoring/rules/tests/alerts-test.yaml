@@ -242,6 +242,45 @@ tests:
         alertname: BackupFailed
         exp_alerts: []
 
+  # The 09:30 data-extract run failed: last schedule (1000 s) is newer than the last success (500 s).
+  # Pending until 65 minutes, then firing.
+  - name: DataExtractFailed fires when the last scheduled extract did not succeed
+    interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="citycare-prod", cronjob="data-extract", job="kube-state-metrics"}'
+        values: '1000x150'
+      - series: 'kube_cronjob_status_last_successful_time{namespace="citycare-prod", cronjob="data-extract", job="kube-state-metrics"}'
+        values: '500x150'
+      - series: 'kube_cronjob_created{namespace="citycare-prod", cronjob="data-extract", job="kube-state-metrics"}'
+        values: '100x150'
+    alert_rule_test:
+      - eval_time: 64m
+        alertname: DataExtractFailed
+        exp_alerts: []
+      - eval_time: 66m
+        alertname: DataExtractFailed
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: citycare-prod, cronjob: data-extract, job: data-extract }
+            exp_annotations:
+              summary: "The daily business report in citycare-prod was not updated"
+              description: "The last scheduled data-extract run did not succeed: a day was not exported, or its Databricks report failed. The log names the day, the step and the reason: kubectl -n citycare-prod logs job/<latest data-extract job> --all-containers."
+              runbook: k3s/monitoring/README.md#alert-reference
+
+  # A run that succeeds a few minutes after it was scheduled never fires.
+  - name: DataExtractFailed stays quiet when the extract succeeds
+    interval: 30s
+    input_series:
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="citycare-prod", cronjob="data-extract", job="kube-state-metrics"}'
+        values: '1000x150'
+      - series: 'kube_cronjob_status_last_successful_time{namespace="citycare-prod", cronjob="data-extract", job="kube-state-metrics"}'
+        values: '500x6 1180x63'
+      - series: 'kube_cronjob_created{namespace="citycare-prod", cronjob="data-extract", job="kube-state-metrics"}'
+        values: '100x150'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: DataExtractFailed
+        exp_alerts: []
+
   # Created, scheduled, never succeeded (no last_successful_time series yet): fires too.
   - name: BackupFailed fires when the backup has never succeeded
     interval: 30s
