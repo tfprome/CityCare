@@ -220,6 +220,28 @@ groups:
           description: "No db-backup run has succeeded since the last scheduled one: today's dump is not in S3. Logs: kubectl -n {{ $labels.namespace }} logs job/<latest db-backup job> --all-containers."
           runbook: k3s/monitoring/README.md#alert-reference
 
+      # The data-extract CronJob (PROD only, k3s/prod/72-data-extract.yaml): its last scheduled run (09:30)
+      # has not succeeded. A run may take up to 60 minutes, so 65 minutes means it failed or never finished.
+      # It covers what Databricks cannot email about: the export, S3, the upload and starting the job.
+      # A run by hand that succeeds clears it.
+      - alert: DataExtractFailed
+        expr: |
+          label_replace(
+            max by (namespace, cronjob) (kube_cronjob_status_last_schedule_time{namespace=~"citycare-.*", cronjob="data-extract"})
+              > on(namespace, cronjob)
+            (
+              max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace=~"citycare-.*", cronjob="data-extract"})
+              or
+              max by (namespace, cronjob) (kube_cronjob_created{namespace=~"citycare-.*", cronjob="data-extract"})
+            ),
+            "job", "data-extract", "cronjob", ".*")
+        for: 65m
+        labels: { severity: warning }
+        annotations:
+          summary: "The daily business report in {{ $labels.namespace }} was not updated"
+          description: "The last scheduled data-extract run did not succeed: a day was not exported, or its Databricks report failed. The log names the day, the step and the reason: kubectl -n {{ $labels.namespace }} logs job/<latest data-extract job> --all-containers."
+          runbook: k3s/monitoring/README.md#alert-reference
+
   # ------------------------------------------------------------------ requests, per service
   # Quiet services are left out (fewer than 0.05 requests/s, 3 per minute): one failed request in a
   # quiet hour is not a trend. The SLO burn-rate alerts (slo.yaml) watch the whole /api.
