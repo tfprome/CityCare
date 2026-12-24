@@ -43,10 +43,10 @@ flowchart LR
       ec2["EC2 t3a.medium · root disk 20 GB<br/>k3s PROD · namespaces citycare-prod, monitoring"]
       ebs[("EBS data disk 10 GB<br/>survives a rebuild")]
     end
-    s3["S3<br/>iac-state · backup · data-raw"]
     sched["EventBridge Scheduler<br/>start 09:00 · stop 19:00<br/>Mon–Fri"]
     cw["CloudWatch<br/>EC2 status-check alarm"]
     sns["SNS topic<br/>email"]
+    s3["S3<br/>iac-state · backup · data-raw"]
   end
 
   dbx["Databricks Free Edition<br/>bronze → silver → gold → dashboard"]
@@ -63,7 +63,6 @@ flowchart LR
   ec2 --- ebs
   ec2 -->|Alertmanager| sns
 
-  ec2 -->|backups + daily raw export| s3
   ec2 -->|push daily file, Files API| dbx
   dbx -->|job / data check failed| mail
 
@@ -71,8 +70,11 @@ flowchart LR
   ec2 -->|health-alert CronJob: app down| sns
   ec2 -->|status checks, free| cw
   cw -->|alarm| sns
+  ec2 --->|backups + daily raw export| s3
   sns --> mail
 ```
+
+The same diagram as a picture, for slides: [architecture-overview.png](architecture-overview.png). It is drawn from the code above; draw it again when that changes.
 
 **How to read it:** solid arrows are normal traffic; dashed arrows are admin access through **SSM**. The server opens that connection outward, so no admin port is open on the internet.
 
@@ -118,8 +120,11 @@ flowchart LR
   appt --> mysql
   bill --> mysql
 
-  auth & pat & appt & bill -->|publish events| mq
-  mq -->|consume, background| notif
+  auth -->|sends user events| mq
+  mq -->|new user| pat
+  appt <-->|sends visit events, gets user events| mq
+  bill <-->|sends invoice events, gets completed visits| mq
+  mq -->|events that need a message| notif
   notif -->|confirmation + reminder emails| smtp
 ```
 
@@ -127,13 +132,15 @@ flowchart LR
 |---|---|---|---|---|
 | frontend | React (nginx) | 80 | none | api-gateway |
 | api-gateway | Node.js | 8000 | none | all services |
-| auth-service | Node.js | 4001 | MongoDB `hcm_auth` | RabbitMQ |
-| patient-service | Node.js | 4002 | MongoDB `hcm_patients` | RabbitMQ |
-| appointment-service | Node.js | 4003 | MySQL `hcm_appointments` | auth, patient, RabbitMQ |
-| billing-service | Node.js | 4004 | MySQL `hcm_billing` | appointment, RabbitMQ |
-| notification-service | Python | 5000 | MongoDB `hcm_notifications` | appointment, RabbitMQ (consumer), SMTP |
+| auth-service | Node.js | 4001 | MongoDB `hcm_auth` | RabbitMQ (publisher only) |
+| patient-service | Node.js | 4002 | MongoDB `hcm_patients` | RabbitMQ (consumer only) |
+| appointment-service | Node.js | 4003 | MySQL `hcm_appointments` | auth, patient, RabbitMQ (publisher and consumer) |
+| billing-service | Node.js | 4004 | MySQL `hcm_billing` | appointment, RabbitMQ (publisher and consumer) |
+| notification-service | Python | 5000 | MongoDB `hcm_notifications` | appointment, RabbitMQ (consumer only), SMTP |
 
 Each service has **its own database and its own database user** with access to that database only. Two storage technologies (document: MongoDB; relational: MySQL) and two languages (JavaScript, Python) meet handbook §3.1.
+
+In PROD, api-gateway and appointment-service scale from 1 to 2 pods when the CPU load is high (`k3s/prod/45-hpa.yaml`).
 
 ---
 
@@ -157,6 +164,7 @@ flowchart LR
 ```
 
 - **Same build:** the image is built **once**; DEV and PROD run the same digest (must-have 4).
+- **Monitoring:** when `k3s/monitoring/` changes, the same pipeline also updates the monitoring stack, in DEV before the approval and in PROD after it.
 - **Zero-downtime:** Deployments use `maxUnavailable: 0`, so a new pod must be Ready before an old one stops; a failed release is undone automatically.
 - **Jenkins credentials:** the AWS key belongs to a user that can only assume `role-ci`. It lives in `vagrant/.env` and the Jenkins credential store, never in Git.
 

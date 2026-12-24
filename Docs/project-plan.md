@@ -4,6 +4,16 @@
 **Owner:** Prome · **Period:** Tue 1 Dec – Wed 30 Dec 2026 · **Version:** v1.1, 4 Dec 2026
 **Related:** [WBS](wbs.md) (tasks, dates, hours), [decision records](ard/README.md)
 
+> **This is the original plan.** Some parts were built differently. For the system as it is now, read [Architecture](architecture.md) and the [Technical Specification](technical-specification.md).
+>
+> | Planned here | Built | Why |
+> |---|---|---|
+> | Separate monitoring VM that reads PROD through an SSM tunnel (§1, §3.1, §3.3, §4, §9) | Prometheus, Alertmanager, Loki and Grafana inside each cluster | [ARD-010](ard/ARD-010-monitoring-in-cluster.md) |
+> | Jenkins deploys to PROD through an SSM tunnel (§5) | SSM Run Command; the deploy runs on the server | [ARD-013](ard/ARD-013-jenkins-build-once-run-command.md) |
+> | Push to ECR before the DEV deploy (§5) | Push only after the approval; DEV gets the image directly from the Jenkins VM | an image that fails in DEV never reaches ECR: `ci/Jenkinsfile` |
+> | Ansible sets up k3s (§1, §2, §3.1, §4) | Vagrant scripts in DEV, EC2 user data in PROD | [ARD-012](ard/ARD-012-terraform-three-stacks.md) |
+> | TLS certificate for the `sslip.io` name (§9) | HTTP only, from allowed addresses | [ARD-017](ard/ARD-017-no-tls-certificate.md) |
+
 This plan answers the six questions in handbook §5: what I deliver and how I prove it, the architecture, my tool choices, milestones, risks and cost, and my engineering standards.
 
 ---
