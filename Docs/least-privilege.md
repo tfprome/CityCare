@@ -71,4 +71,4 @@ The passwords never appear on a command line or in a log. `deploy.sh` pipes them
 
 ### PROD
 
-_Run `k3s/prod/check-db-users.sh` after the deploy, and paste the table from `reports/db-users-<time>.md` here._
+23 Dec 2026, `k3s/prod/check-db-users.sh`: **41 of 41 checks PASS** (`reports/db-users-20261223-094221.md`). Each service uses its own database user and its own broker user, and none uses root.

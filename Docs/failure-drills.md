@@ -72,15 +72,20 @@ The script exits non-zero if any drill fails.
 
 ## 4. Results
 
-_To fill in from `reports/failure-drills-<time>.md` after the PROD runs. Times are in seconds from the fault (`stopstart` and `daily`: from the start)._
+From `reports/failure-drills-20261222-143158.md` and `failure-drills-20261224-091606.md`. Times are from the fault (`stopstart` and `daily`: from the start).
 
 | Date | Drill | Fault | Detected | Back | Recovered | Down | Data loss | Result | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| | pod | `appointment-service` pod deleted | | | | | | | |
-| | rabbitmq | `rabbitmq-0` deleted | | | | | | | |
-| | node | drain, reboot, uncordon | | | | | | | |
-| | stopstart | stop, then start | | | | | | | |
-| | daily | the 09:00 scheduled start | | | | | not measured (see stopstart) | | |
+| 22 Dec | pod | `appointment-service` pod deleted | 1 s | 10 s | **14 s** | 6 s (3 of 7 failed) | none | PASS | |
+| 22 Dec | rabbitmq | `rabbitmq-0` deleted | 1 s | 39 s | **53 s** | 42 s (15 of 21 failed) | none; 0 unpublished events in the logs | PASS | 4 services restarted, as designed; all 4 queues have a consumer after 63 s |
+| 22 Dec | node | drain, reboot, uncordon | 4 s | 71 s | **152 s** | 140 s (69 of 76 failed) | none | PASS | |
+| 22 Dec | stopstart | stop, then start | – | 49 s | **115 s** | 147 s (57 of 59 failed), including the stop | none | PASS | new public IP |
+| 24 Dec | daily | the 09:00 scheduled start | – | – | **109 s** | – | not measured (see stopstart) | PASS | last service ready at 09:02:16 |
+
+- **`daily`, 24 Dec:** the report prints 905 s. That is a second api-gateway pod, added by autoscaling at 09:15. All services were ready after 109 s.
+- **`daily`, 22 Dec** (19,785 s) is not valid: the pods had been restarted by other work before the measurement.
+- The "node Ready" time of `daily` is not usable: Kubernetes keeps the time from before the stop.
+- Memory was not recorded during the drills.
 
 ## 5. Recovery time and possible data loss, per failure
 
@@ -88,11 +93,11 @@ This table is for the Recovery Plan. The recovery times come from §4. "Possible
 
 | Failure | Recovers by itself | Recovery time (measured) | Data lost (measured) | Possible data loss (worst case) |
 |---|---|---|---|---|
-| A service pod dies | yes, the Deployment | _from `pod`_ | _from `pod`_ | **No stored data.** The requests that were in flight to that service fail, and the user sees an error and tries again. Everything a service keeps is in MySQL or MongoDB |
-| RabbitMQ dies | yes, the StatefulSet; the services restart and reconnect | _from `rabbitmq`_ | _from `rabbitmq`_ | **No stored data, but events can be lost.** The queues are durable and messages are persistent, on the EBS data volume, so queued messages are kept. An event published in the seconds between the broker going away and the service noticing is lost: there are no publisher confirms. The database change stays without its follow-up. See the known risk below |
-| The node restarts | yes, k3s starts at boot after the data volume | _from `node`_ | _from `node`_ | **No stored data.** The databases are on the EBS data volume, and the drain shuts them down cleanly. Requests in flight fail |
-| The daily stop and start | yes, every morning | _from `stopstart` and `daily`_ | _from `stopstart`_ | **No stored data.** Committed writes are on the EBS data volume. The stop does not drain the node: kubelet has no graceful node shutdown set, so the OS stops the containers as it shuts down. If a database is cut off, MySQL (InnoDB redo log) and MongoDB (WiredTiger journal) recover committed data at the next start. Nothing is written while the server is stopped |
-| A database or the disk is lost | no: `restore.sh` from the last backup | RTO: `Docs/restore-rehearsal.md` | – | **Up to one working day** (RPO): everything since the 18:30 backup |
+| A service pod dies | yes, the Deployment | 14 s | none | **No stored data.** The requests that were in flight to that service fail, and the user sees an error and tries again. Everything a service keeps is in MySQL or MongoDB |
+| RabbitMQ dies | yes, the StatefulSet; the services restart and reconnect | 53 s | none | **No stored data, but events can be lost.** The queues are durable and messages are persistent, on the EBS data volume, so queued messages are kept. An event published in the seconds between the broker going away and the service noticing is lost: there are no publisher confirms. The database change stays without its follow-up. See the known risk below |
+| The node restarts | yes, k3s starts at boot after the data volume | 152 s | none | **No stored data.** The databases are on the EBS data volume, and the drain shuts them down cleanly. Requests in flight fail |
+| The daily stop and start | yes, every morning | 115 s and 109 s | none | **No stored data.** Committed writes are on the EBS data volume. The stop does not drain the node: kubelet has no graceful node shutdown set, so the OS stops the containers as it shuts down. If a database is cut off, MySQL (InnoDB redo log) and MongoDB (WiredTiger journal) recover committed data at the next start. Nothing is written while the server is stopped |
+| A database or the disk is lost | no: `restore.sh` from the last backup | 163 s for two databases ([Restore rehearsal](restore-rehearsal.md)) | none, with a backup 66 s old | **Up to one working day** (RPO): everything since the 18:30 backup |
 
 ### Known risk: events lost while RabbitMQ is down
 

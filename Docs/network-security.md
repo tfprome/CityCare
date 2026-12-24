@@ -26,7 +26,8 @@ So the gateway reaches only the services, and each service reaches only its own 
 
 | Pods | Settings |
 |---|---|
-| frontend, api-gateway, the five services, mailhog, the exporters, the backup/restore/health-alert/data-extract Jobs | non-root user, `allowPrivilegeEscalation: false`, all capabilities dropped, read-only root filesystem (`emptyDir` for `/tmp`), seccomp `RuntimeDefault` |
+| api-gateway, the five services, mailhog, the exporters, the backup/restore/health-alert/data-extract Jobs | non-root user, `allowPrivilegeEscalation: false`, all capabilities dropped, read-only root filesystem (`emptyDir` for `/tmp`), seccomp `RuntimeDefault` |
+| frontend (**exception**) | The same, but nginx starts as root and keeps 4 capabilities (CHOWN, SETUID, SETGID, NET_BIND_SERVICE) |
 | mongo, mysql, rabbitmq (**changed in #661120**) | The same. They now run as their image's own user **999** instead of starting as root and switching (`gosu`). The data directories on the node already belong to 999 (`user_data`). The root filesystem is read-only; MySQL gets `emptyDir`s for `/var/run/mysqld` and `/tmp`, MongoDB and RabbitMQ one for `/tmp` (the only places they write outside the volume) |
 
 On the first deploy of this change, `deploy.sh` checks whether the old database containers, which still run as root, have files under their data directory not owned by 999. If so, it gives those files to 999 before the new pods start. On volumes from the old entrypoints that number is normally 0.
@@ -66,4 +67,9 @@ The targets have to be up for the "open" rows; every target except the frontend 
 
 ### PROD
 
-_Run `k3s/prod/check-network.sh` after the deploy, and paste the three tables from `reports/network-<time>.md` here._
+23 Dec 2026, `k3s/prod/check-network.sh`: **100 of 104 checks PASS** (`reports/network-20261223-094423.md`). **All traffic checks passed.** The other 4:
+
+| Failed check | Reason | Risk and action |
+|---|---|---|
+| Pod `frontend`: not set to run as non-root | The standard nginx image starts as root | **Open finding.** Limited by a read-only filesystem, no privilege escalation and only 4 capabilities. Fix: an unprivileged nginx image |
+| ServiceAccounts `db-backup`, `default`, `health-alert`: may read `clustertrustbundles` | Kubernetes gives this right to every ServiceAccount (built-in role `system:cluster-trust-bundle-discovery`, checked on 24 Dec). The script does not expect it yet | None from our setup: these are public certificates, and the pods of `db-backup` and `default` have no token |
