@@ -59,7 +59,7 @@ flowchart LR
   dev -.->|kubectl, Grafana: SSM tunnel| ec2
   ecr -->|pull, instance role| ec2
   ssm -->|secrets at deploy| ec2
-  users -->|HTTP| ec2
+  users --->|HTTP| ec2
   ec2 --- ebs
   ec2 -->|Alertmanager| sns
 
@@ -74,7 +74,7 @@ flowchart LR
   sns --> mail
 ```
 
-The same diagram as a picture, for slides: [architecture-overview.png](architecture-overview.png). It is drawn from the code above; draw it again when that changes.
+The same diagram as a picture, for slides: [architecture-overview.png](architecture-overview.png). It is drawn from the code above, with the real trainee ID; draw it again when that changes.
 
 **How to read it:** solid arrows are normal traffic; dashed arrows are admin access through **SSM**. The server opens that connection outward, so no admin port is open on the internet.
 
