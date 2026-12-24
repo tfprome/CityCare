@@ -124,7 +124,7 @@ Images appear in the manifests as `citycare-prod/<app>`. `deploy.sh` replaces th
 
 - Values only live in shell variables and pipes. They are never printed, never put on a command line and never written to disk.
 - SSM is the source of truth, so the Secrets are rebuilt on every run. A missing parameter stops the deploy.
-- **Never change a database password in SSM alone.** The databases on the data volume keep the old one. Change it in the database first, then in SSM, then run `./deploy.sh` and `kubectl -n citycare-prod rollout restart deployment`. The steps are in the Runbook.
+- **Never change a database password in SSM alone.** The databases on the data volume keep the old one. Change it in the database first, then in SSM, then run `./deploy.sh` and `kubectl -n citycare-prod rollout restart deployment`. The steps are in `Docs/runbook.md`, §10.
 - To rotate `jwt-secret` or `internal-api-key`: overwrite the parameter, run `./deploy.sh`, then `kubectl -n citycare-prod rollout restart deployment`. This logs everyone out.
 
 ## Data
@@ -186,7 +186,7 @@ MongoDB, MySQL and RabbitMQ write to `/var/lib/citycare-data/{mongo,mysql,rabbit
   kubectl -n citycare-prod logs job/<name> --all-containers           # dump sizes, then the S3 listing
   aws s3 ls s3://trainee-30256-citycare-s3-backup1/db/ --recursive    # what is stored
   ```
-- **Restore:** see #661116 (restore script and rehearsal).
+- **Restore:** `./restore.sh` (`Docs/recovery.md`, `Docs/restore-rehearsal.md`).
 
 ## Failure drills
 
@@ -231,4 +231,3 @@ kubectl -n citycare-prod get hpa                  # targets show CPU %, not <unk
 - **No HTTPS certificate:** no domain or certificate may be bought, so 443 serves Traefik's self-signed certificate.
 - **Frontend runs as root:** this is the stock nginx image, as in DEV. It runs with a read-only filesystem and only the capabilities nginx needs.
 - **Egress is not restricted:** only incoming traffic is restricted.
-- **Not here yet:** the data-extract CronJob (WBS week 4).
