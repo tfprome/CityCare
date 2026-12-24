@@ -209,7 +209,7 @@ Task-level breakdown: [wbs.md](wbs.md). Before each checkpoint, an evidence page
 | Trivy blocks on an unfixable base-image CVE | Medium / Low | Fail only on fixable HIGH and CRITICAL; documented `.trivyignore` with an expiry |
 | A secret leaks | Low / High | gitleaks in the pipeline; rotate at once and report (handbook §10) |
 | PROD public IP changes at every start (no Elastic IP), breaking the URL, the TLS certificate and the URL check | High / Medium | `<ip>.sslip.io` hostname printed by `make prod-url`; certificate re-issued after each start; admin access by instance ID through SSM |
-| A service not on the guideline's list is refused (DynamoDB, AWS Budgets) | Medium / Low | Use only listed services: S3-native Terraform locking; Cost Explorer and Infracost instead of Budgets |
+| A service not on the guideline's list is refused (DynamoDB, AWS Budgets) | Medium / Low | Use only listed services: S3-native Terraform locking; Cost Explorer instead of Budgets |
 
 ---
 
@@ -231,8 +231,8 @@ How I keep it low:
 - **CPU credits watched:** unlimited mode bills only the CPU above the baseline. The surplus is checked in Cost Explorer (EC2 "CPU Credits" usage type). Cutting the steady load (probes, exporters) lowers it.
 - **Lifecycle rules on ECR and S3:** keep the last 10 images, and expire backups after 14 days.
 - **Logs:** application logs go to Loki on the monitoring VM, not CloudWatch Logs.
-- **Cost checks:** Cost Explorer twice a week and Infracost on Terraform changes. There is no AWS Budgets or billing alarm, because Budgets is not on the guideline's list and billing alarms exist only in `us-east-1`.
-- **Destroying everything at handover.** The Cost Report (WBS 4.4.1) compares this estimate with the actual bill.
+- **Cost checks:** Cost Explorer twice a week. Infracost was planned but not used. There is no AWS Budgets or billing alarm, because Budgets is not on the guideline's list and billing alarms exist only in `us-east-1`.
+- **Destroying everything at handover.** The [Cost Report](cost-report.md) (WBS 4.4.1) compares this estimate with the actual bill.
 
 ---
 
