@@ -80,7 +80,7 @@ These constraints shaped every choice below. They come from the AWS guideline, t
 | Monitoring | Prometheus, Grafana, Alertmanager, Loki (monitoring VM); CloudWatch alarm + in-cluster health-alert CronJob + SNS (backstop) | — |
 | Backups | CronJob with `mysqldump` and `mongodump` → S3 (PROD only) | — |
 | Data platform | S3 raw → Databricks Free Edition (Unity Catalog Volume, Asset Bundles, Delta) | Databricks CLI ≥ 1.0 |
-| Cost control | EventBridge Scheduler stop/start, Cost Explorer, Infracost | — |
+| Cost control | EventBridge Scheduler stop/start, Cost Explorer | — |
 
 ---
 
@@ -250,10 +250,10 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 
 | | |
 |---|---|
-| **Decision** | **EventBridge Scheduler** starts the EC2 at 08:30 and stops it at 18:00 on working days, calling the EC2 API directly. `cpu_credits = "unlimited"` (was `standard` until 21 Dec 2026, see Trade-offs). Lifecycle rules on ECR and S3. Costs are checked twice a week in **Cost Explorer**, and Terraform changes are priced with **Infracost** |
+| **Decision** | **EventBridge Scheduler** starts the EC2 at 09:00 and stops it at 19:00 (Asia/Dhaka) on working days, calling the EC2 API directly. `cpu_credits = "unlimited"` (was `standard` until 21 Dec 2026, see Trade-offs). Lifecycle rules on ECR and S3. Costs are checked twice a week in **Cost Explorer**. Actual figures: [Cost Report](cost-report.md) |
 | **Alternatives** | Running 24/7; AWS Budgets alarms |
 | **Why** | The server is needed only during working hours. AWS Budgets is not on the guideline's list |
-| **Benefits** | About **$13–16 a month instead of about $40** · a price is seen before a change is applied · the daily restart doubles as a self-healing test |
+| **Benefits** | About **$13 a month instead of about $33.5** before CPU credits (24/7) · the daily restart doubles as a self-healing test |
 | **Trade-offs** | The platform must come back healthy by itself every morning, so every workload is a Deployment or StatefulSet with probes, and data is on persistent volumes. **CPU credits:** the steady load (k3s, 3 databases, 7 services, monitoring) is above the t3a.medium baseline of 20 %. In `standard` mode the credits ran out on 21 Dec 2026, and AWS held the node at 20 % CPU: deploys crawled and SSM sessions timed out. `unlimited` removes the throttle; CPU above the baseline is billed (≈ $0.05 per vCPU-hour, a few dollars a month) and checked in Cost Explorer |
 
 ---
@@ -284,7 +284,7 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 | Recoverable | Nightly dumps to S3, scripted and timed restore, failure drills, self-healing after each start | 6 |
 | Secure | No secrets in Git, SSM Parameter Store, one database user per service, non-root images, NetworkPolicies, ports 80/443 only, SSM instead of SSH, Trivy, gitleaks, IAM permissions boundary | 7 |
 | Business data | S3 raw (write-once) → Volume → bronze/silver/gold, `MERGE`, data checks, failure email | 8 |
-| Low cost | Scheduled stop/start, no NAT/LB/EIP, free-tier services, lifecycle rules, Cost Explorer, Infracost | 9 |
+| Low cost | Scheduled stop/start, no NAT/LB/EIP, free-tier services, lifecycle rules, Cost Explorer | 9 |
 | Operable by someone else | Plain manifests, one Jenkinsfile, READMEs per folder, Runbook, Recovery Plan, ADRs | 10 |
 
 ---
