@@ -6,6 +6,8 @@
 
 This document states the client's ten must-haves as testable business requirements. For each one, it shows **where the project plan delivers it** and **what evidence proves it**. It describes *what* must be true. The *how* (tools, design) is in the project plan and the decision records.
 
+> **Note, 24 Dec 2026:** the "monitoring VM" named below was not built. Monitoring runs inside each cluster instead, so it also works when the PC is off: [ARD-010](ard/ARD-010-monitoring-in-cluster.md). The requirements themselves have not changed.
+
 ---
 
 ## 1. The business problem

@@ -23,7 +23,7 @@ The expected cost is just under the estimate. Stopping the server outside workin
 | CPU credits | $2–4 | $0.08 | $0.08 | $1.16 | 21.7 × $0.053, the cost on 22 Dec |
 | EBS gp3, 30 GB | $2.4 | $1.10 | $1.12 | $2.40 | 30 GB × $0.08 |
 | ECR, S3, data transfer | $0.2–0.3 | $0.03 | $0.03 | $0.07 | current daily cost × 30 |
-| SSM, Scheduler, SNS, CloudWatch, Lambda | $0 | $0 | $0 | $0 | inside the free tier |
+| SSM, Scheduler, SNS, CloudWatch | $0 | $0 | $0 | $0 | inside the free tier |
 | **Billed under our tag** | | **$4.69** | **$4.93** | **$11.79** | |
 | Public IPv4 | $1 | not shown | not shown; ≈ $0.49 calculated | $1.09 | 217 h × $0.005 |
 | **Total** | **$13–16** | | **≈ $5.43** | **≈ $12.88** | |
