@@ -102,3 +102,11 @@ data/scripts/prove-rerun.sh YYYY-MM-DD --rebuild
 data/scripts/generate-activity.sh http://<PROD address>
 ```
 
+## 6. Results
+
+| Date | Test | Result |
+|---|---|---|
+| 23 Dec 2026 | The same day run again (`prove-rerun.sh`, test schema) | the 3 tables are identical: same rows, same checksum |
+| 23 Dec 2026 | Silver and gold dropped and rebuilt from raw (test schema) | identical |
+
+Evidence: `reports/rerun-20261223-111631.md`.

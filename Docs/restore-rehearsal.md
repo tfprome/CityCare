@@ -58,8 +58,8 @@ Run it outside pipeline runs. billing-service and patient-service are unavailabl
 
 | | Target | Measured / stated |
 |---|---|---|
-| **RPO** | ≤ 24 h (BR-06.3) | **One working day by design.** The backup runs at 18:30 on working days. The server stops at 19:00 and nothing is written while it is stopped. Worst case: data written between 18:30 and a failure the next working day before 18:30. Rehearsal (fresh backup): _see results_ |
-| **RTO** | measured | _see results_: from the loss to data back, services healthy and counts checked |
+| **RPO** | ≤ 24 h (BR-06.3) | **One working day by design.** The backup runs at 18:30 on working days. The server stops at 19:00 and nothing is written while it is stopped. Worst case: data written between 18:30 and a failure the next working day before 18:30. Rehearsal (fresh backup): 66 s |
+| **RTO** | measured | **163 s** for two databases (22 Dec 2026): from the loss to data back, services healthy and counts checked |
 
 ## 5. Results
 
@@ -79,8 +79,10 @@ Test data removed afterwards. This checks the restore logic only. The timed evid
 
 ### PROD rehearsal
 
-_To fill in from `reports/restore-rehearsal-<time>.md` after the first run (the server was stopped on 21 Dec)._
+From `reports/restore-rehearsal-20261222-105655.md`. Result: **PASS**.
 
 | Date | Lost | Backup used | Detection | Restore Job | RTO (loss to verified) | RPO (rehearsal) | Counts |
 |---|---|---|---|---|---|---|---|
-| | `hcm_billing`, `hcm_patients` | | | | | | |
+| 22 Dec 2026 | `hcm_billing`, `hcm_patients` | `2026-12-22/105859` (made for the rehearsal) | **not detected** within 30 s: `/api/health` still answered 200 | 28 s | **163 s** | 66 s | equal on all 4 tables and collections |
+
+`/api/health` does not notice a missing database. After data errors, check the databases themselves.

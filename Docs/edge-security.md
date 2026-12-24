@@ -52,7 +52,7 @@ The instance:
 | cors | GET from another sslip.io site: Allow-Origin | none | none | PASS |
 | cors | same-origin GET: status | 200 | 200 | PASS |
 
-Inbound sources: the two office /32 addresses (`allowed_ingress_cidrs`). Run the check again after the gateway change is deployed. The CORS rows are then closed by design, not by accident.
+Inbound sources: the two office /32 addresses (`allowed_ingress_cidrs`). **After the gateway change was deployed** (23 Dec 2026): again **15 of 15 PASS** (`reports/edge-20261223-101650.md`). The CORS rows are now closed by design, not by accident.
 
 ## 4. TLS: out of scope
 
