@@ -2,11 +2,13 @@
 
 **Project:** CityCare, a microservices healthcare app moved onto a DevOps platform (DEV on a local k3s VM, PROD on AWS)  
 **Owner:** Prome  
-**Version:** v1, 2 Dec 2026
+**Version:** v2, 24 Dec 2026 (final index, Redmine #661135)
 
 An **architecture decision record** captures one important choice: the problem, the options considered, what was decided, why, and what it costs us. These records are known elsewhere as ADRs. The client's handbook (§5.1) asks for one for every important choice, so that anyone can see *why* the system looks the way it does, not only *what* it is.
 
-This folder holds one record for each service, covering **why the service exists** and **why its stack was chosen**, plus one for the message bus that connects them.
+Records 001–008 cover the application: **why each service exists**, **why its stack was chosen**, and the message bus. Records 009–017 cover the platform.
+
+Records 011–016 were written down on 24 Dec 2026, after the decisions were already in use. The reasons come from the [Technical Specification](../technical-specification.md) and the code.
 
 ## 1. Index
 
@@ -22,6 +24,13 @@ This folder holds one record for each service, covering **why the service exists
 | 008 | [Messaging (RabbitMQ)](ARD-008-messaging-rabbitmq.md) | One RabbitMQ topic exchange for background work between services | Accepted |
 | 009 | [Testing in the pipeline](ARD-009-testing-in-the-pipeline.md) | Lint + unit tests in each Dockerfile's test stage before the build; read-only API smoke test after every rollout | Accepted |
 | 010 | [Monitoring in each cluster](ARD-010-monitoring-in-cluster.md) | Prometheus, Alertmanager, Loki, Alloy and Grafana in a `monitoring` namespace in DEV and PROD, instead of a monitoring VM; PROD alerts through SNS | Accepted |
+| 011 | [Kubernetes: k3s, plain manifests](ARD-011-kubernetes-k3s-plain-manifests.md) | k3s on one node in DEV and PROD, plain YAML, databases in the cluster | Accepted |
+| 012 | [Terraform in three stacks](ARD-012-terraform-three-stacks.md) | PROD can be destroyed and rebuilt while data, images and backups stay | Accepted |
+| 013 | [Release pipeline](ARD-013-jenkins-build-once-run-command.md) | Jenkins builds once, PROD runs the same digest after approval, deployed through SSM Run Command | Accepted |
+| 014 | [Secrets](ARD-014-secrets-parameter-store.md) | SSM Parameter Store in PROD, generated values in DEV, nothing in Git | Accepted |
+| 015 | [Backups](ARD-015-backups-logical-dumps.md) | MySQL and MongoDB dumps to S3 at 18:30 on working days, restored by script | Accepted |
+| 016 | [Daily report](ARD-016-data-pipeline-databricks.md) | Write-once raw files in S3, pushed to Databricks for cleaning, checks and the report | Accepted |
+| 017 | [No TLS certificate](ARD-017-no-tls-certificate.md) | HTTP for the office addresses only, because the IP changes every day | Accepted |
 
 ## 2. The system at a glance
 
@@ -41,7 +50,7 @@ Browser ─▶ frontend (React, nginx) ─▶ api-gateway (Node) ─┬─▶ au
 | **One service per business job**, each owning its own database | A failure or change in one area (for example billing) cannot corrupt or block another. Each service can be released alone, which must-have 4 requires. |
 | **Two storage technologies**: MongoDB and MySQL | Each is used where it fits best. MongoDB holds flexible, document-shaped data (users, medical files, notifications). MySQL holds data that must stay strictly consistent (schedules, money). The brief requires at least two. |
 | **Two languages**: JavaScript (Node.js) and Python | The brief requires more than one. Node.js covers most services with one shared toolset. Python fits the background-heavy notification service. |
-| **Database per service, least privilege** | Each MySQL service has its own database and its own user, which can only reach that database (`infra/mysql/init.sql`). No service reads another's tables. They talk through APIs and events only. |
+| **Database per service, least privilege** | Each MySQL service has its own database and its own user, which can only reach that database (PROD: `k3s/prod/11-mysql.yaml`). No service reads another's tables. They talk through APIs and events only. |
 | **Configuration from environment variables** | No secrets in code (must-have 7). The same image runs in DEV and PROD with different settings, which must-have 4 requires. |
 
 ## 3. Template

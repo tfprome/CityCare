@@ -2,8 +2,8 @@
 
 **Project:** CityCare, a hospital and clinic management system on microservices, moved onto a DevOps platform  
 **Owner:** Prome  
-**Version:** v1, 7 Dec 2026 (the final version is WBS 4.5.3)  
-**Related:** [BRD](brd.md) · [Project Plan](project-plan.md) · [Architecture](architecture.md) · [WBS](wbs.md) · [Architecture Decision Records](ard/README.md)
+**Version:** v2 final, 24 Dec 2026, as built (Redmine #661135, WBS 4.5.3)  
+**Related:** [BRD](brd.md) · [Project Plan](project-plan.md) · [Architecture](architecture.md) · [WBS](wbs.md) · [Architecture Decision Records](ard/README.md) · [Runbook](runbook.md) · [Recovery Plan](recovery.md)
 
 This document lists every technology in CityCare and answers three questions for each one:
 
@@ -47,7 +47,7 @@ These constraints shaped every choice below. They come from the AWS guideline, t
 
 | Constraint | Effect on the choices |
 |---|---|
-| One AWS region and **one `t3a.medium` (2 vCPU, 4 GB)** with gp3 ≤ 30 GB | Everything must be light: a small Kubernetes, small images, and monitoring kept off the node |
+| One AWS region and **one `t3a.medium` (2 vCPU, 4 GB)** with gp3 ≤ 30 GB | Everything must be light: a small Kubernetes, small images, and a small monitoring stack with memory limits |
 | No NAT gateway, Elastic IP or load balancer | One public subnet; Traefik on the node; a changing public IP |
 | Only the AWS services on the guideline's list | No DynamoDB (state locking in S3), no AWS Budgets (Cost Explorer instead), no EKS |
 | Every resource created from code, tagged with 5 tags, named `trainee-<id>-citycare-…`, every IAM role with the permissions boundary | Terraform with `default_tags`; one naming rule |
@@ -67,17 +67,17 @@ These constraints shaped every choice below. They come from the AWS guideline, t
 | Relational data | MySQL | 8.4 |
 | Document data | MongoDB | 7 |
 | Messaging | RabbitMQ | 3.13 (management) |
-| Email in DEV | MailHog | v1.0.1 |
-| Containers | Docker, multi-stage Alpine builds, tini, non-root user | — |
-| Kubernetes | k3s (DEV and PROD) with Traefik ingress | — |
+| Email (DEV and PROD) | MailHog: mails stay inside the cluster | v1.0.1 |
+| Containers | Docker, multi-stage Alpine builds, tini, non-root user (except the frontend, §7) | — |
+| Kubernetes | k3s (DEV and PROD) with Traefik ingress | PROD: v1.37.4+k3s1 on 24 Dec 2026, stable channel |
 | Manifests | Plain Kubernetes YAML in `k3s/<env>/` | — |
 | Infrastructure as code | Terraform | ≥ 1.10, AWS provider ~> 6.0 |
-| Server setup | EC2 `user_data` (PROD), Vagrant shell provisioning (VMs) | — |
+| Server setup | EC2 `user_data` (PROD), Vagrant shell provisioning (DEV VM) | — |
 | CI/CD | Jenkins, one Jenkinsfile, in the DEV VM | — |
 | Image registry | Amazon ECR | — |
 | Secrets | Generated in DEV; AWS SSM Parameter Store in PROD | — |
 | Security scanning | Trivy, gitleaks | — |
-| Monitoring | Prometheus, Grafana, Alertmanager, Loki (monitoring VM); CloudWatch alarm + in-cluster health-alert CronJob + SNS (backstop) | — |
+| Monitoring | Prometheus, Alertmanager, Loki, Alloy, Grafana in each cluster; CloudWatch alarm, health-alert CronJob and SNS as a backstop | versions: [ARD-010](ard/ARD-010-monitoring-in-cluster.md) |
 | Backups | CronJob with `mysqldump` and `mongodump` → S3 (PROD only) | — |
 | Data platform | S3 raw → Databricks Free Edition (Unity Catalog Volume, Asset Bundles, Delta) | Databricks CLI ≥ 1.0 |
 | Cost control | EventBridge Scheduler stop/start, Cost Explorer | — |
@@ -116,7 +116,7 @@ Each choice is described the same way: what we chose, what else we considered, w
 
 | | |
 |---|---|
-| **Decision** | Multi-stage builds. The build stage installs dependencies; the runtime stage is plain `alpine:3.21` (Node) or `python:3.12-alpine`, with **no npm or pip**, running as **user 10001**, with **tini** as PID 1 |
+| **Decision** | Multi-stage builds. The build stage installs dependencies; the runtime stage is plain `alpine:3.21` (Node) or `python:3.12-alpine`, with **no npm or pip**, running as **user 10001**, with **tini** as PID 1. The frontend is the exception: the standard nginx image, which starts as root with a read-only filesystem and few capabilities |
 | **Alternatives** | Distroless images; full Debian images; single-stage images |
 | **Why** | The PROD node has 4 GB of memory and 30 GB of disk, and every image is scanned for CVEs. Fewer packages mean fewer findings and faster pulls |
 | **Benefits** | Small images that pull fast after each morning start · fewer CVEs for Trivy to report · a container escape lands as an unprivileged user · tini forwards SIGTERM, so pods stop in seconds during rollouts instead of waiting for the kill timeout |
@@ -140,39 +140,39 @@ Each choice is described the same way: what we chose, what else we considered, w
 | **Alternatives** | Helm charts; Kustomize; Argo CD (GitOps) |
 | **Why** | Seven services and three data stores fit easily in plain files. A template layer would add a tool to learn and debug without solving a real problem here |
 | **Benefits** | **Every line can be read and explained** at the handover · what is in Git is exactly what runs · `kubectl diff` and `kubectl apply` work directly · nothing extra runs on the small node (Argo CD alone needs several hundred MB) |
-| **Trade-offs** | DEV and PROD files repeat some content. The differences (namespace, image source, resources) are kept small and listed in each folder's README |
+| **Trade-offs** | DEV and PROD files repeat some content. The differences (namespace, image source, resources) are kept small and listed in each folder's README. Record: [ARD-011](ard/ARD-011-kubernetes-k3s-plain-manifests.md) |
 
 ### 4.4 Infrastructure as code and server setup: Terraform, `user_data`, Vagrant
 
 | | |
 |---|---|
-| **Decision** | **Terraform** creates every AWS resource (network, EC2, IAM, ECR, S3, SSM names, scheduler, alarms). k3s is installed on PROD by the **EC2 `user_data`** script, and on the local VMs by **Vagrant shell provisioning**. There is **no Ansible** |
+| **Decision** | **Terraform** creates every AWS resource (network, EC2, IAM, ECR, S3, scheduler, alarm) except the SSM secrets, which a script creates (§4.8). k3s is installed on PROD by the **EC2 `user_data`** script, and on the DEV VM by **Vagrant shell provisioning**. There is **no Ansible** |
 | **Alternatives** | CloudFormation; Pulumi; Terraform + Ansible |
 | **Why** | Terraform is the most widely used tool for this, shows a **plan before every change**, and can destroy everything cleanly at handover. Installing k3s is one command, so a configuration-management tool would add a second language and an SSH or SSM transport without adding value |
 | **Benefits** | Must-have 2 is met with one tool per layer · `default_tags` puts the 5 required tags on **every** resource automatically · the naming rule is defined once (`local.prefix`) · `terraform destroy` removes everything, which the handover requires · a new PROD node configures itself at first boot, so rebuilding from zero is one command (`make up-prod`) |
-| **Trade-offs** | State is local today (`infra/terraform/persistent`). It moves to S3 with **S3-native locking** (`use_lockfile`, Terraform ≥ 1.10) in WBS 2.4.1, which avoids DynamoDB, a service not on the guideline's list. `user_data` runs only at first boot, so changes to it mean replacing the instance, which is fast and is exactly what the rebuild drill proves |
+| **Trade-offs** | The state is in S3 with **S3-native locking** (`use_lockfile`, Terraform ≥ 1.10), which avoids DynamoDB, a service not on the guideline's list. Only the small `bootstrap` stack, which creates that bucket, keeps its state on the engineer's PC. `user_data` runs only at first boot, so changes to it mean replacing the instance, which is fast and is exactly what the rebuild drill proves |
 
-The data bucket lives in a separate **persistent** stack (`infra/terraform/persistent`). Destroying and rebuilding PROD then does not touch the raw data, which must be kept forever (data guideline §1).
+There are **three stacks**. `bootstrap` holds the state bucket. `persistent` holds the data disk, the buckets, ECR, the alert topic and Jenkins' AWS access. `prod` holds the server and its network. Destroying and rebuilding `prod` does not touch the data: measured on 23 Dec 2026, 19 min 4 s, nothing lost. Record: [ARD-012](ard/ARD-012-terraform-three-stacks.md).
 
-### 4.5 Environments: DEV on a local VM, PROD on one EC2, monitoring separate
+### 4.5 Environments: DEV on a local VM, PROD on one EC2
 
 | | |
 |---|---|
-| **Decision** | DEV on a Vagrant VM on the engineer's PC (k3s in WSL until the VM exists); PROD on one EC2 `t3a.medium`; a second VM for monitoring |
-| **Alternatives** | DEV also in AWS; monitoring inside each cluster |
-| **Why** | DEV in AWS would double the bill. Monitoring inside PROD would take memory from the app on a 4 GB node |
-| **Benefits** | DEV costs nothing · DEV and PROD run the **same images and the same manifests**, so "works in DEV" means something · one Grafana shows both environments · monitoring keeps working while PROD is being rebuilt |
-| **Trade-offs** | The monitoring VM is off when the PC is off. A small AWS backstop covers this (§4.11) |
+| **Decision** | DEV on a Vagrant VM on the engineer's PC, together with Jenkins; PROD on one EC2 `t3a.medium`. Each cluster has its own monitoring (§4.11) |
+| **Alternatives** | DEV also in AWS; a separate monitoring VM (the first plan) |
+| **Why** | DEV in AWS would double the bill, and only one server is allowed |
+| **Benefits** | DEV costs nothing · DEV and PROD run the **same images** and nearly the same manifests, so "works in DEV" means something · alert rules and dashboards are tested in DEV first |
+| **Trade-offs** | DEV and Jenkins are off when the PC is off. PROD and its alerts do not depend on the PC |
 
 ### 4.6 CI/CD: Jenkins with one Jenkinsfile
 
 | | |
 |---|---|
-| **Decision** | Jenkins in the DEV VM, configured as code, with **one Jenkinsfile**: test → gitleaks → build (tag = commit SHA) → Trivy → push to ECR → deploy DEV → smoke test → **manual approval** → deploy PROD (same digest) → smoke test → automatic rollback on failure |
+| **Decision** | Jenkins in the DEV VM, configured as code, with **one Jenkinsfile**: find the changed services → gitleaks → lint and unit tests → build (tag = commit SHA) → Trivy → deploy DEV → smoke test → **manual approval** → push to ECR → deploy PROD (same digest) → smoke test. A failed rollout or smoke test puts the earlier images back |
 | **Alternatives** | GitHub Actions; GitLab CI |
-| **Why** | Jenkins runs next to DEV at no cost and can reach both clusters directly. The `input` step is a real approval gate. It polls GitHub, because the VM accepts no inbound webhooks |
-| **Benefits** | **Build once, deploy the same digest everywhere** (must-have 4): PROD runs exactly what was tested in DEV · only changed services are rebuilt (`changeset`) · a vulnerable image or leaked secret stops the release before it reaches any environment · rolling updates with `maxUnavailable: 0` give **zero-downtime** releases · a failed rollout is undone automatically with `kubectl rollout undo` |
-| **Trade-offs** | Jenkins is one more server to look after, and it is down when the PC is off. Releases happen only during working hours, so this is acceptable |
+| **Why** | Jenkins runs next to DEV at no cost. It deploys to PROD through **SSM Run Command** as the role `role-ci`, so it needs no open port, no personal key and no PROD kubeconfig. The `input` step is a real approval gate. It polls GitHub, because the VM accepts no inbound webhooks |
+| **Benefits** | **Build once, deploy the same digest everywhere** (must-have 4): PROD runs exactly what was tested in DEV · only changed services are rebuilt (`changed-services.sh`) · a vulnerable image or leaked secret stops the release before it reaches any environment · rolling updates with `maxUnavailable: 0` give **zero-downtime** releases · a failed release is undone automatically (tested in DEV and PROD on 21 Dec 2026) |
+| **Trade-offs** | Jenkins is one more server to look after, and it is down when the PC is off. Releases happen only during working hours, so this is acceptable. Records: [ARD-009](ard/ARD-009-testing-in-the-pipeline.md), [ARD-013](ard/ARD-013-jenkins-build-once-run-command.md) |
 
 ### 4.7 Image registry: Amazon ECR
 
@@ -182,69 +182,69 @@ The data bucket lives in a separate **persistent** stack (`infra/terraform/persi
 | **Alternatives** | Docker Hub; GitHub Container Registry |
 | **Why** | On the guideline's list, in the same region as PROD, and controlled by IAM |
 | **Benefits** | The PROD node pulls with its **instance role** through the kubelet `ecr-credential-provider`, so there is no pull secret to rotate · immutable tags mean a SHA can never be overwritten · a second, independent CVE scan · storage stays at cents a month |
-| **Trade-offs** | Jenkins needs an AWS key to push. It lives only in the Jenkins credential store |
+| **Trade-offs** | Jenkins needs an AWS key. It belongs to a user that can only assume `role-ci`, and lives only in `vagrant/.env` and the Jenkins credential store |
 
 ### 4.8 Secrets: generated in DEV, SSM Parameter Store in PROD
 
 | | |
 |---|---|
-| **Decision** | DEV: `k3s/dev/deploy.sh` generates missing Secrets with `openssl rand` and pipes them to `kubectl`. PROD: **SSM Parameter Store** SecureString values under `/trainee-<id>/citycare/*`, read at deploy time with the instance role |
+| **Decision** | DEV: `k3s/dev/deploy.sh` generates missing Secrets with `openssl rand` and pipes them to `kubectl`. PROD: **SSM Parameter Store** SecureString values under `/trainee-<id>/citycare/*`, read at deploy time: with the node role when Jenkins deploys, with the engineer's login when `deploy.sh` runs from the PC |
 | **Alternatives** | HashiCorp Vault; Sealed Secrets; AWS Secrets Manager |
 | **Why** | The guideline names Parameter Store. Standard-tier SecureString with the `aws/ssm` key is free, while Secrets Manager costs $0.40 per secret per month. Vault would need its own server |
 | **Benefits** | **No secret value in Git, images or Jenkins logs.** Git holds only names and `*.example` files · secrets are never written to disk or put on a command line · one Kubernetes Secret per consumer, so a pod receives only what it needs · the Databricks token also lives here and is read by the extract job, never printed |
-| **Trade-offs** | Database passwords are fixed when a volume is first created, so a Secret and its volume must be kept or deleted together. `deploy.sh` keeps existing Secrets for this reason |
+| **Trade-offs** | Database passwords are fixed when a volume is first created, so a Secret and its volume must be kept or deleted together. In PROD, SSM is the source, and a password is changed in the database first ([Runbook §10](runbook.md#10-change-a-password-or-key)). Record: [ARD-014](ard/ARD-014-secrets-parameter-store.md) |
 
 ### 4.9 Security scanning: Trivy and gitleaks
 
 | | |
 |---|---|
-| **Decision** | **gitleaks** scans every commit for secrets. **Trivy** scans images and dependencies, and fails the build on **HIGH or CRITICAL findings that have a fix** |
+| **Decision** | **gitleaks** scans the new commits in every build. **Trivy** scans each image, and fails the build on **CRITICAL findings that have a fix**. HIGH findings are reported |
 | **Alternatives** | Snyk; Grype |
 | **Why** | Both are free single binaries, run offline in Jenkins, and return a non-zero exit code that can stop the pipeline |
-| **Benefits** | A secret or a fixable vulnerability never reaches DEV or PROD · results are kept with each build as evidence for must-have 7 |
-| **Trade-offs** | Base-image CVEs with no fix would block every build, so they are allowed only through a documented `.trivyignore` with an expiry date |
+| **Benefits** | A leaked secret or a fixable CRITICAL vulnerability stops the release before DEV · results are kept with each build as evidence for must-have 7 |
+| **Trade-offs** | HIGH findings and findings without a fix do not stop a release: they must be read in the build's report. There is no ignore list |
 
 ### 4.10 Network and access: no open admin ports
 
 | | |
 |---|---|
-| **Decision** | One VPC, one public subnet in one AZ. The security group opens **only 80 and 443**. Admin access, `kubectl` and monitoring go through **SSM Session Manager** by instance ID. S3 traffic uses a free **S3 gateway endpoint**. IMDSv2 is required |
+| **Decision** | One VPC, one public subnet in one AZ. The security group opens **only 80 and 443, for the office addresses**. Admin access, `kubectl` and Grafana go through **SSM Session Manager** by instance ID. S3 traffic uses a free **S3 gateway endpoint**. IMDSv2 is required |
 | **Alternatives** | SSH with a bastion host; a NAT gateway with private subnets; a load balancer |
 | **Why** | The guideline forbids NAT, Elastic IPs and load balancers. SSM needs no inbound port and no SSH key |
 | **Benefits** | **No SSH (22) and no Kubernetes API (6443) on the internet** · every admin session is logged by AWS · no keys to lose or rotate · S3 traffic is free and never crosses the internet |
-| **Trade-offs** | The public IP changes at every start. The site is reached at `<ip>.sslip.io` (`make prod-url` prints it), and every tool uses the instance ID instead of the IP |
+| **Trade-offs** | The public IP changes at every start. The command in [Runbook §2](runbook.md#2-before-you-start) prints today's address, and every tool finds the server by its name tag. There is no trusted TLS certificate ([ARD-017](ard/ARD-017-no-tls-certificate.md)). Checked on 23 Dec 2026: [Edge security](edge-security.md), [Network security](network-security.md), [Least privilege](least-privilege.md) |
 
 ### 4.11 Monitoring and alerting
 
 | | |
 |---|---|
-| **Decision** | **Prometheus, Grafana, Alertmanager and Loki** from upstream plain manifests on the monitoring VM. PROD runs only a Prometheus agent and Promtail, which send data through an **SSM tunnel**. A **backstop in AWS**: a CloudWatch alarm on EC2 status checks, and an in-cluster **health-alert CronJob** that calls `/api/health` through Traefik every 5 minutes, both sending email through **SNS**. The CronJob replaced a Lambda probe (8 Dec 2026): ingress is limited to the office IP while building, so a public probe can't reach the site |
-| **Alternatives** | kube-prometheus-stack inside each cluster; CloudWatch only |
-| **Why** | The full stack would take about 1 GB on the 4 GB PROD node. CloudWatch Logs is billed per GB ingested |
-| **Benefits** | Dashboards, a service level (SLO) and alerts for **both** environments in one place (must-have 5) · no metrics port is open on PROD · application logs cost nothing · "site down" is still reported when the PC is off · everything in AWS stays inside the free tier |
-| **Trade-offs** | Two alerting paths to maintain. Alarms use `treat_missing_data = notBreaching`, so the nightly stop does not raise false alarms. k3s itself down on a healthy server isn't reported while the PC is off (the CronJob can't run) |
+| **Decision** | **Prometheus, Alertmanager, Loki, Alloy and Grafana** in the namespace `monitoring` of **each cluster**, from plain manifests. PROD alerts go by email through **SNS**, DEV alerts to MailHog. A **backstop** next to it: a CloudWatch alarm on the EC2 status checks, and a **health-alert CronJob** that calls `/api/health` through Traefik every 5 minutes |
+| **Alternatives** | A monitoring VM on the engineer's PC (the first plan); kube-prometheus-stack; CloudWatch only |
+| **Why** | An SSM tunnel carries traffic only from the PC into AWS, so PROD could not send its metrics to the VM, and alerts would stop with the PC. Full reasons: [ARD-010](ard/ARD-010-monitoring-in-cluster.md) |
+| **Benefits** | PROD alerts do not depend on the PC · the same rules and dashboards in DEV and PROD, tested in the pipeline · a service level (99.5 % availability, 95 % of requests under 0.5 s, over 7 days) with burn-rate alerts · one request ID finds a request in the logs of every service · nothing is public |
+| **Trade-offs** | It takes about 550 MiB on the 4 GB node. Metrics and logs are on the server's root disk, so a rebuild loses them and starts the 7-day window again. If k3s itself stops on a healthy server, no alert is sent |
 
 ### 4.12 Backup and recovery
 
 | | |
 |---|---|
-| **Decision** | A nightly Kubernetes CronJob runs `mysqldump` and `mongodump` and writes compressed files to the S3 backup bucket, which expires them after 14 days. It runs at 18:30 on working days, before the 19:00 stop, as read-only database users and `role-backup` (only `db/` in the bucket). PROD only: DEV data is seed data. Restore is a script, rehearsed and timed |
+| **Decision** | A nightly Kubernetes CronJob runs `mysqldump` and `mongodump` and writes compressed files to the S3 backup bucket, which expires them after 14 days. It runs at 18:30 on working days, before the 19:00 stop, as read-only database users and `role-backup` (only `db/` in the bucket). PROD only: DEV data is seed data. Restore is a script, rehearsed in PROD: two databases in 163 s ([Recovery Plan](recovery.md)) |
 | **Alternatives** | EBS snapshots; AWS Backup |
 | **Why** | Logical dumps can be restored into a fresh database on any machine, including after a full rebuild. Snapshots restore only the whole disk |
 | **Benefits** | Proven restore with a measured **RTO and RPO** (must-have 6) · no new image (the database images hold the dump tools) · the lifecycle rule keeps cost flat |
-| **Trade-offs** | Data written between the last backup and a failure can be lost (RPO up to one day). This is stated, measured and accepted for this project |
+| **Trade-offs** | Data written between the last backup and a failure can be lost (RPO up to one day). This is stated and accepted for this project. Record: [ARD-015](ard/ARD-015-backups-logical-dumps.md) |
 
 ### 4.13 Data platform: S3 raw → Databricks
 
 | | |
 |---|---|
-| **Decision** | A daily extract job exports **new and changed** appointments and invoices for one date as JSON lines, writes them to `s3://trainee-<id>-citycare-s3-data-raw/<table>/date=YYYY-MM-DD/` (**write-once**), and pushes the same file to a **Unity Catalog Volume** with the Databricks Files API. A **Databricks Asset Bundle** (`data/databricks.yml`) defines the schema, Volume and job: bronze → silver (clean, deduplicate, mask personal data, 5 checks) → gold → dashboard |
+| **Decision** | A CronJob at 09:30 on working days exports the **new and changed** appointments and invoices of every finished day as JSON lines, writes them to `s3://trainee-<id>-citycare-s3-data-raw/<table>/date=YYYY-MM-DD/` (**write-once**), and pushes the same file to a **Unity Catalog Volume** with the Databricks Files API. A **Databricks Asset Bundle** (`data/databricks.yml`) defines the schema, Volume and job: bronze → silver (clean, deduplicate, drop patient details, 5 checks) → gold → dashboard |
 | **Alternatives** | Athena over S3; a pandas report on the cluster |
 | **Why** | The data guideline requires Databricks. Free Edition cannot read S3, so the platform pushes |
-| **Benefits** | **Raw data is kept forever and never edited**: S3 refuses to overwrite (`--if-none-match`), the Volume refuses too (`overwrite=false`), and versioning is on, so silver and gold can always be rebuilt · the job takes a **`date` parameter** and uses `MERGE`, so a rerun or backfill gives the same numbers · the job, schema and Volume are code, deployed with `databricks bundle deploy` · personal data is dropped before anything is displayed · the extract proves itself: it checks that S3 and the Volume hold exactly the exported bytes and writes an evidence table |
-| **Trade-offs** | Free Edition has a small daily quota, so there is one small job a day. Raw files hold personal data, so the bucket and the workspace stay private; it is dropped before silver. Details: `Docs/data-pipeline.md` |
+| **Benefits** | **Raw data is kept forever and never edited**: S3 refuses to overwrite (`--if-none-match`) and versioning is on, so silver and gold can always be rebuilt · the job takes a **`date` parameter** and uses `MERGE`, so a rerun or backfill gives the same numbers · the job, schema and Volume are code, deployed with `databricks bundle deploy` · patient details are dropped before anything is displayed · each day has a manifest with counts and sums from MySQL, and the job checks its result against it |
+| **Trade-offs** | Free Edition has a small daily quota, so there is one small job a day. Raw files hold personal data, so the bucket and the workspace stay private; it is dropped before silver. Details: [Data pipeline](data-pipeline.md). Record: [ARD-016](ard/ARD-016-data-pipeline-databricks.md) |
 
-The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointments and 1 invoice were exported, stored in S3 and the Volume, and read back by the job with the same counts. See `data/scripts/extract.sh` and `data/src/path_test.py`.
+The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointments and 1 invoice were exported, stored in S3 and the Volume, and read back by the job with the same counts. The daily pipeline replaced that test on 23 Dec 2026. Running a day again, and rebuilding from raw, gave identical tables.
 
 ### 4.14 Cost control
 
@@ -261,13 +261,13 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 ## 5. How the choices work together
 
 1. **Commit.** The engineer pushes to a `feature/RM-<ticket>-…` branch and merges to `main` through a pull request.
-2. **Build and check.** Jenkins polls GitHub. It tests only the changed services, runs gitleaks, builds one image tagged with the commit SHA, and scans it with Trivy.
-3. **Store.** The image goes to ECR, where its tag can never be overwritten.
-4. **Test copy.** Jenkins deploys that digest to k3s DEV and runs the smoke tests.
-5. **Approve.** The engineer approves in Jenkins.
+2. **Build and check.** Jenkins polls GitHub. It runs gitleaks, tests only the changed services, builds one image per service tagged with the commit SHA, and scans it with Trivy.
+3. **Test copy.** Jenkins deploys that image to k3s DEV and runs the smoke tests.
+4. **Approve.** The engineer approves in Jenkins.
+5. **Store.** The same image goes to ECR, where its tag can never be overwritten.
 6. **Release.** Jenkins, as the CI role `trainee-<id>-citycare-role-ci`, runs the PROD deploy **on the node** through SSM Run Command and rolls the **same digest** out with zero downtime. If the rollout or the smoke test fails, it is undone.
-7. **Watch.** Prometheus, Loki and Grafana watch both environments. The CloudWatch alarm, the health-alert CronJob and SNS watch PROD even when the PC is off.
-8. **Protect.** Nightly backups go to S3. Secrets stay in Parameter Store. Only ports 80 and 443 are open.
+7. **Watch.** Each cluster has its own Prometheus, Loki and Grafana. PROD sends its alerts through SNS, also when the PC is off. The CloudWatch alarm and the health-alert CronJob are the backstop.
+8. **Protect.** A backup goes to S3 every working day at 18:30. Secrets stay in Parameter Store. Only ports 80 and 443 are open.
 9. **Learn from the data.** Each day's changes go to S3 raw and the Databricks Volume, and become the daily business report.
 10. **Save.** The server stops every evening and on weekends, and everything is destroyed with Terraform at handover.
 
@@ -279,13 +279,25 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 |---|---|---|
 | Reproducible: nothing built by hand | Terraform, `user_data`, Vagrant, `k3s/<env>/` manifests, `deploy.sh`, Asset Bundles | 2 |
 | Same code in test and live | Build once, SHA tags, immutable ECR tags, deploy by digest | 1, 4 |
-| Zero-downtime releases with rollback | Rolling updates with `maxUnavailable: 0`, readiness probes, `rollout undo` | 4 |
+| Zero-downtime releases with rollback | Rolling updates with `maxUnavailable: 0`, readiness probes, automatic return to the earlier images | 4 |
 | Problems seen before customers | Prometheus, Grafana, Alertmanager, Loki; CloudWatch alarm + health-alert CronJob + SNS backstop | 5 |
-| Recoverable | Nightly dumps to S3, scripted and timed restore, failure drills, self-healing after each start | 6 |
-| Secure | No secrets in Git, SSM Parameter Store, one database user per service, non-root images, NetworkPolicies, ports 80/443 only, SSM instead of SSH, Trivy, gitleaks, IAM permissions boundary | 7 |
+| Recoverable | Daily dumps to S3, scripted and timed restore, failure drills, self-healing after each start | 6 |
+| Secure | No secrets in Git, SSM Parameter Store, one database and broker user per service, non-root images (except the frontend), NetworkPolicies, ports 80/443 only, SSM instead of SSH, Trivy, gitleaks, IAM permissions boundary | 7 |
 | Business data | S3 raw (write-once) → Volume → bronze/silver/gold, `MERGE`, data checks, failure email | 8 |
 | Low cost | Scheduled stop/start, no NAT/LB/EIP, free-tier services, lifecycle rules, Cost Explorer | 9 |
-| Operable by someone else | Plain manifests, one Jenkinsfile, READMEs per folder, Runbook, Recovery Plan, ADRs | 10 |
+| Operable by someone else | Plain manifests, one Jenkinsfile, READMEs per folder, [Runbook](runbook.md), [Recovery Plan](recovery.md), [ADRs](ard/README.md) | 10 |
+
+**Measured in PROD:**
+
+| Goal | Result | Date |
+|---|---|---|
+| Availability (target 99.5 % over 7 days) | 100 %; only about 12 hours after the rebuild are counted, mostly while the server was stopped | 24 Dec |
+| Requests under 0.5 s (target 95 %) | 99.7 %, same period | 24 Dec |
+| Restore two databases | 163 s | 22 Dec |
+| Rebuild the server | 19 min 4 s | 23 Dec |
+| Morning start until every service is ready | 109 s | 24 Dec |
+| Memory in use | 2.65 GiB, 70 % | 24 Dec |
+| Cost | about $12.9 a month ([Cost Report](cost-report.md)) | 24 Dec |
 
 ---
 
@@ -293,19 +305,30 @@ The data path was tested end to end on 7 Dec 2026 (Redmine #660008): 3 appointme
 
 | Gap | Impact | Plan |
 |---|---|---|
-| One PROD node, no high availability | Node failure means downtime until it restarts | Accepted by the guideline; covered by alerts, backups and drills |
-| The public IP changes at every start | The URL and TLS certificate change daily | `<ip>.sslip.io` printed by `make prod-url`; certificate re-issued at start; tools use the instance ID |
-| Terraform state is local | Only one machine can apply | Move to S3 with `use_lockfile` (WBS 2.4.1) |
-| `project-plan.md` and `wbs.md` still mention Ansible | Older wording; Ansible was dropped on 4 Dec 2026 | Update those documents to match this specification |
-| Monitoring VM is off when the PC is off | Detailed alerts stop | The AWS backstop still reports "node down" and "site down" |
+| One PROD server, no high availability | A server failure means downtime | Accepted by the guideline; covered by alerts, backups and drills |
+| The public IP changes at every start | The address changes daily | [Runbook §2](runbook.md#2-before-you-start) prints it; tools find the server by its name tag |
+| No trusted TLS certificate | Logins cross the network unencrypted | Open to the office addresses only; needs a domain before real use ([ARD-017](ard/ARD-017-no-tls-certificate.md)) |
+| The frontend (nginx) starts as root | Weaker isolation than the other services | Limited by a read-only filesystem and few capabilities; change to an unprivileged nginx image |
+| Events are published without confirmation | An event sent while RabbitMQ fails can be lost | Publisher confirms or an outbox table ([Failure drills §5](failure-drills.md#5-recovery-time-and-possible-data-loss-per-failure)) |
+| Loss of the data disk was never rehearsed as a whole | Recovery time unknown | Both parts are tested separately ([Recovery Plan §5](recovery.md#5-not-tested-and-known-limits)) |
+| PROD password changes were not rehearsed | Risk of a mistake | Steps in [Runbook §10](runbook.md#10-change-a-password-or-key); try in DEV first |
+| The k3s version is not pinned | A rebuild can install a newer version | Set `k3s_version` in `infra/terraform/prod` |
+| k3s stopped on a healthy server sends no alert | Noticed by users first | A check from outside, once PROD is reachable from outside |
+| Outgoing traffic of the pods is not restricted | A compromised pod could reach the internet | Egress NetworkPolicies |
+| `project-plan.md` and `wbs.md` describe the first plan (Ansible, monitoring VM) | They differ from what was built | Kept as the plan; this document describes the result |
 
 ---
 
 ## 8. Related documents
 
 - [Business Requirements (BRD)](brd.md): the ten must-haves and constraints
-- [Project Plan](project-plan.md): scope, milestones, risks, cost estimate
+- [Runbook](runbook.md): operate, release, fix, change passwords
+- [Recovery Plan and Test Report](recovery.md): what to do after a loss, and the measured results
+- [Cost Report](cost-report.md): actual and monthly cost
+- [Data pipeline](data-pipeline.md): the daily report
+- Security: [Least privilege](least-privilege.md), [Network security](network-security.md), [Edge security](edge-security.md)
+- [Project Plan](project-plan.md): the plan at the start
 - [Architecture](architecture.md): diagrams of every flow
 - [Work Breakdown Structure](wbs.md): tasks and dates
-- [Architecture Decision Records](ard/README.md): one record per service and for messaging
-- Folder READMEs: [`k3s/dev/README.md`](../k3s/dev/README.md)
+- [Architecture Decision Records](ard/README.md): 17 records: application and platform
+- Folder READMEs: [`ci/`](../ci/README.md), [`infra/terraform/`](../infra/terraform/README.md), [`k3s/prod/`](../k3s/prod/README.md), [`k3s/dev/`](../k3s/dev/README.md), [`k3s/monitoring/`](../k3s/monitoring/README.md)
